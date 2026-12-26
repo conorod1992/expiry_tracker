@@ -490,7 +490,7 @@ Use `view` to select `all`, `next_expiry`, `next_actionable`, `expiring_this_yea
 
 1. For an edit or removal, search first. If several records match, ask which one to use. Supply the returned `id` as `item_id`.
 2. The first call creates a proposal. Review the exact item, proposed changes and any permanent deletion. Creating an item through Assist shares it with Assist.
-3. The same administrator can open `review_path` when the panel is enabled and approve or cancel there. Alternatively, after explicit approval in a later conversation turn, the agent can call the **same tool** with only `{"confirmation_id":"<value from proposal>"}`.
+3. The same administrator can open `review_path` when the panel is enabled and approve or cancel there. **Decline** and **Escape** both cancel the proposal. Alternatively, after explicit approval in a later conversation turn, the agent can call the **same tool** with only `{"confirmation_id":"<value from proposal>"}`.
 4. Only a successful confirmation saves the change. The proposal expires after five minutes, is single-use, and is invalidated on reload. If the record changed, request a new preview.
 
 A different Home Assistant context is required for conversational confirmation. The integration cannot independently prove what a person said to an agent. Only enable changes for an agent you trust to ask and wait for approval. Keep writes disabled if you need all changes to be made manually.

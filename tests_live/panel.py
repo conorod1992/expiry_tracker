@@ -104,13 +104,13 @@ async def widths(page, admin, out):
     await page.set_viewport_size({"width": 1440, "height": 975})
 
 
-async def exercise(page, reader, manager, sample, hass, deliveries, proposal, out):
+async def exercise(page, reader, manager, sample, hass, deliveries, proposals, out):
     try:
         await widths(page, True, out)
         await widths(reader, False, out)
         await editor_checks(page, reader, manager, sample, hass, deliveries, out)
         await batches(page, manager, hass, out)
-        await search_and_dates(page, reader, manager, sample, hass, proposal, out)
+        await search_and_dates(page, reader, manager, sample, hass, proposals, out)
         await rejected_edits(page, manager)
         await large_lists(page, manager, out)
         assert not page.errors and not reader.errors, (page.errors, reader.errors)
@@ -134,6 +134,12 @@ async def editor_checks(page, reader, manager, sample, hass, deliveries, out):
     assert len(deliveries) == 1 and deliveries[0]["target"] == "fixture"
     await panel.locator("details.delivery summary").click()
     row = panel.locator(f'article[data-id="{sample.id}"]')
+    selection = row.locator("[data-select-item]")
+    await selection.press("Space")
+    await expect(selection).to_be_checked()
+    await expect(panel.locator(".detail")).to_have_count(0)
+    await selection.press("Space")
+    await expect(selection).not_to_be_checked()
     dismiss = row.locator("[data-item-action=ack]")
     await dismiss.focus()
     await dismiss.press("Enter")
@@ -170,6 +176,8 @@ async def editor_checks(page, reader, manager, sample, hass, deliveries, out):
     )
     await edit.click()
     await form.locator("[name=notes]").fill("Draft during renewal")
+    await expect(panel.locator("#toasts")).to_have_text("", timeout=8000)
+    await expect(form.locator("[name=notes]")).to_have_value("Draft during renewal")
     renewed = await manager.async_renew(sample.id, sample.expiry_date + timedelta(days=365))
     await expect(form.locator(".editor-banner")).to_contain_text("another session")
     await save.click()
@@ -291,7 +299,7 @@ async def batches(page, manager, hass, out):
     _LOGGER.info("Cards, timeline, archive, undo and partial failures passed")
 
 
-async def search_and_dates(page, reader, manager, sample, hass, proposal, out):
+async def search_and_dates(page, reader, manager, sample, hass, proposals, out):
     panel = page.locator(PANEL)
     search = panel.locator("[data-filter=search]")
     await panel.evaluate("""el=>{
@@ -363,9 +371,11 @@ async def search_and_dates(page, reader, manager, sample, hass, proposal, out):
     await panel.locator("dialog [type=submit]").click()
     await expect(panel.locator("dialog")).to_have_count(0)
     assert manager.get_item(old.id).actionable_from.isoformat() == "2037-07-12"
+    origin = page.url.split("/expiry-tracker")[0]
+    await cold_renewals(page, reader, manager, origin, old)
     await manager.async_delete_item(old.id)
     await expect(panel.locator(".item-card")).to_have_count(4)
-    origin = page.url.split("/expiry-tracker")[0]
+    proposal, declined, expired = proposals
     await page.goto(origin + proposal["review_path"])
     await expect(panel.locator("dialog")).to_contain_text("Requested from Assist", timeout=20000)
     await expect(panel.locator("dialog")).to_contain_text("shared with Assist")
@@ -374,9 +384,60 @@ async def search_and_dates(page, reader, manager, sample, hass, proposal, out):
     assert manager.get_item(proposal["after"]["id"]).assist_shared
     await manager.async_delete_item(proposal["after"]["id"])
     await expect(panel.locator(".item-card")).to_have_count(4)
+    await decline_requests(page, manager, origin, declined, expired)
     _LOGGER.info(
         "Search race, caret, renewal events, deliberate backfill and Assist approval passed"
     )
+
+
+async def cold_renewals(page, reader, manager, origin, old):
+    """Cold links require admin rights and a currently renewable record."""
+    url = f"{origin}/expiry-tracker?renew={old.id}"
+    await reader.goto(url)
+    await expect(reader.locator(PANEL + " #notice")).to_contain_text(
+        "An administrator is required", timeout=20000
+    )
+    await expect(reader.locator(PANEL + " dialog")).to_have_count(0)
+    panel = page.locator(PANEL)
+    await page.goto(url)
+    expiry = panel.locator("dialog [name=new_expiry_date]")
+    await expect(expiry).to_have_value("2038-08-31", timeout=20000)
+    assert "renew=" not in page.url
+    await manager.async_close(old.id, "Closed while reviewing")
+    await page.keyboard.press("Escape")
+    await expect(panel.locator(".item-card")).to_have_count(4)
+    await page.goto(url)
+    await expect(panel.locator("#notice")).to_contain_text("no active action", timeout=20000)
+    await expect(panel.locator("dialog")).to_have_count(0)
+    _LOGGER.info("Cold renewal links checked for an admin, viewer and archived record")
+
+
+async def decline_requests(page, manager, origin, declined, expired):
+    """Escape revokes the proposal. Closing an expired request must never trap the user."""
+    panel = page.locator(PANEL)
+    dialog = panel.locator("dialog")
+    url = origin + declined["review_path"]
+    await page.goto(url)
+    await expect(dialog).to_contain_text("Decline this", timeout=20000)
+    assert "proposal=" not in page.url
+    await page.keyboard.press("Escape")
+    await expect(dialog).to_have_count(0)
+    await expect(panel.locator("#toasts")).to_contain_text("Assist request declined")
+    await page.goto(url)
+    await expect(panel.locator("#notice")).to_contain_text("unavailable or expired", timeout=20000)
+    await expect(dialog).to_have_count(0)
+    await page.goto(origin + expired["review_path"])
+    await expect(dialog).to_contain_text("Let this expire", timeout=20000)
+    with patch(
+        "custom_components.expiry_tracker.assist_changes.monotonic", return_value=float("inf")
+    ):
+        await dialog.locator("[type=submit]").click()
+        await expect(dialog.locator(".inline-error")).to_contain_text("unavailable or expired")
+    await dialog.locator("[data-action=close-modal]").click()
+    await expect(dialog).to_have_count(0)
+    await expect(panel.locator("#notice")).to_contain_text("unavailable or expired")
+    assert len(manager.list_items()) == 4
+    _LOGGER.info("Assist cancellation, replay and expired approval checks passed")
 
 
 async def rejected_edits(page, manager):

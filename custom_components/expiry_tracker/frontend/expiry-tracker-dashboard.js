@@ -744,13 +744,19 @@ class ExpiryTrackerPanel extends HTMLElement {
       }
       case "reopen":
         return this.reopen(this.current);
-      case "close-modal":
-        if (this.modal.type === "proposal")
-          await this.call("proposal", {
-            action: "cancel",
-            confirmation_id: this.modal.proposal.confirmation_id,
-          });
-        return this.closeDialog();
+      case "close-modal": {
+        if (this.modal.type !== "proposal") return this.closeDialog();
+        const token = this.modal.proposal.confirmation_id;
+        try {
+          await this.call("proposal", { action: "cancel", confirmation_id: token });
+          this.toast("Assist request declined");
+        } catch (error) {
+          this.notice("Could not verify cancellation. " + errorText(error));
+        } finally {
+          this.closeDialog();
+        }
+        return;
+      }
       case "select-visible":
         if (this.stale) return;
         this.selected =
@@ -859,7 +865,7 @@ class ExpiryTrackerPanel extends HTMLElement {
     const dialog = this.$("dialog");
     dialog.addEventListener("cancel", (event) => {
       event.preventDefault();
-      if (!this.busy) this.closeDialog();
+      this.perform(() => this.action("close-modal"));
     });
     dialog.showModal();
     if (modal.type === "renew" && modal.item.action_type !== "cancel") {

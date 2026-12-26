@@ -139,9 +139,10 @@ async def test_tools(hass, admin, viewer):
         assert result.get("saved") or result.get("deleted")
     assert (await call(read, "query_expiry_items"))["total"] == 1
     _LOGGER.info("All six tools and combined API passed")
-    return await call(
-        management, "add_item", name="Requested from Assist", expiry_date="2035-09-11"
-    )
+    return [
+        await call(management, "add_item", name=name, expiry_date="2035-09-11")
+        for name in ("Requested from Assist", "Decline this", "Let this expire")
+    ]
 
 
 async def fixture(hass):
@@ -212,7 +213,7 @@ async def fixture(hass):
         await create("Travel pass", 530, "Identity/document")
         await create("Water filter", 45, "Custom supplies", requires_action=False)
         await hass.async_block_till_done()
-        proposal = await test_tools(hass, admin, viewer)
+        proposals = await test_tools(hass, admin, viewer)
         with (
             TestCase().assertLogs(
                 "homeassistant.helpers.storage", level="ERROR"
@@ -243,7 +244,7 @@ async def fixture(hass):
             try:
                 page = await open_panel(browser, origin, login, out)
                 reader = await open_panel(browser, origin, await tokens(hass, viewer, origin), out)
-                await exercise(page, reader, manager, sample, hass, deliveries, proposal, out)
+                await exercise(page, reader, manager, sample, hass, deliveries, proposals, out)
                 await options_dialog(page, origin, entry, hass, out)
             finally:
                 await browser.close()
