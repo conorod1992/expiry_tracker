@@ -7,6 +7,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
@@ -58,6 +59,14 @@ def _current_event(item: ExpiryItem, status: ExpiryStatus, days: int) -> str | N
     return None
 
 
+def _target_available(hass: HomeAssistant, target: str) -> bool:
+    """A new notify entity can have an unknown state until its first message."""
+    if not target.startswith("notify."):
+        return False
+    state = hass.states.get(target)
+    return state is not None and state.state != STATE_UNAVAILABLE
+
+
 def native_status(hass: HomeAssistant) -> str:
     """Expose readiness, never the configured destination, to the panel."""
     entry = get_entry(hass)
@@ -68,19 +77,22 @@ def native_status(hass: HomeAssistant) -> str:
         *configured.split(".", 1)
     ):
         return "unavailable"
-    if (
-        configured == "notify.send_message"
-        and not entry.options.get(CONF_NOTIFICATION_TARGET, "").strip()
-    ):
-        return "missing_target"
+    if configured == "notify.send_message":
+        target = entry.options.get(CONF_NOTIFICATION_TARGET, "").strip()
+        if not target:
+            return "missing_target"
+        if not _target_available(hass, target):
+            return "target_unavailable"
     return "failed" if entry.runtime_data.delivery_error else "ready"
 
 
 async def _send(hass: HomeAssistant, service: str, target: str, title: str, message: str) -> None:
     data = {"title": title, "message": message}
     if service == "send_message":
-        if not target:
-            raise ValueError("A notify entity is required")
+        # Core can log a missing entity and return normally. Never turn that
+        # into a delivery receipt, even if the target vanished during a sweep.
+        if not _target_available(hass, target):
+            raise ValueError("The configured notify entity is not available")
         data["entity_id"] = target
     elif target:
         data["target"] = target
@@ -153,6 +165,8 @@ async def async_process_notifications(hass: HomeAssistant) -> None:
     async with manager.delivery_lock:
         target = entry.options.get(CONF_NOTIFICATION_TARGET, "").strip()
         service = configured.split(".", 1)[1]
+        if service == "send_message" and not _target_available(hass, target):
+            return
         now = datetime.now(UTC)
         today = local_today()
         receipts: list[tuple[ExpiryItem, str, str]] = []

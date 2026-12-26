@@ -179,12 +179,13 @@ class ExpiryTrackerManager:
         *,
         limit: int | None = 50,
         include_closed: bool = False,
+        search_aliases: bool = True,
     ) -> list[ExpiryItem]:
         scored: list[tuple[int, str, ExpiryItem]] = []
         for item in self._items.values():
             if item.closed and not include_closed:
                 continue
-            if not matches_search(item, query):
+            if not matches_search(item, query, aliases=search_aliases):
                 continue
             score = (
                 0

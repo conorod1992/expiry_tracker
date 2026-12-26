@@ -226,12 +226,13 @@ async def async_register_services(hass: HomeAssistant) -> None:
             _error(err)
 
     async def search(call: ServiceCall) -> dict[str, Any]:
+        private = await _can_view_private(call)
         rows = get_manager(hass).search(
             call.data["query"],
             limit=call.data["limit"],
             include_closed=call.data["include_closed"],
+            search_aliases=private,
         )
-        private = await _can_view_private(call)
         return {"items": [decorate(item, private=private) for item in rows], "count": len(rows)}
 
     hass.services.async_register(

@@ -165,3 +165,36 @@ async def test_action_metadata_covers_registered_schemas(hass, installed):
             field = fields[key.schema]
             assert field.get("required", False) == isinstance(key, vol.Required), (service, key)
             assert selector(field["selector"]) and field["description"]
+
+
+async def test_viewer_search_matches_only_visible_fields(
+    hass, installed, hass_read_only_user, hass_admin_user
+):
+    from homeassistant.core import Context
+
+    record = await installed.runtime_data.async_create_item(
+        {
+            "name": "Policy",
+            "category": "Insurance",
+            "expiry_date": "2032-05-01",
+            "aliases": ["Private nickname"],
+            "notes": "private memo",
+        }
+    )
+
+    async def lookup(user, query):
+        return await hass.services.async_call(
+            DOMAIN,
+            "search_items",
+            {"query": query},
+            blocking=True,
+            return_response=True,
+            context=Context(user_id=user.id) if user else Context(),
+        )
+
+    for user in (None, hass_admin_user):
+        assert (await lookup(user, "nickname"))["items"][0]["id"] == record.id
+    for term in ("Policy", "Insurance"):
+        public = (await lookup(hass_read_only_user, term))["items"][0]
+        assert public["id"] == record.id and "aliases" not in public and "notes" not in public
+    assert (await lookup(hass_read_only_user, "nickname"))["count"] == 0

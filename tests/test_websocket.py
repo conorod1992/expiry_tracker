@@ -273,6 +273,10 @@ async def test_notification_status_and_saved_target_only(hass, hass_ws_client):
     hass.config_entries.async_update_entry(
         entry, options={**entry.options, "notification_target": "notify.test"}
     )
+    assert await status() == "target_unavailable"
+    hass.states.async_set("notify.test", "unavailable")
+    assert await status() == "target_unavailable"
+    hass.states.async_set("notify.test", "unknown")
     assert await status() == "ready"
     assert not (await _call(client, "test_notification", target="notify.other"))["success"]
     assert not calls
@@ -296,3 +300,49 @@ async def test_subscription_contains_only_change_or_renew_id(hass, hass_ws_clien
     assert (await client.receive_json())["event"] == {"type": "renew", "item_id": "a"}
     await client.send_json_auto_id({"type": "unsubscribe_events", "subscription": subscribed["id"]})
     assert (await client.receive_json())["success"]
+
+
+async def test_missing_notify_entity_does_not_consume_a_delivery(hass, hass_ws_client):
+    from homeassistant.components.notify import DATA_COMPONENT, NotifyEntity
+    from homeassistant.setup import async_setup_component
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.expiry_tracker.notifications import async_process_notifications
+
+    assert await async_setup_component(hass, "notify", {})
+    assert hass.services.has_service("notify", "send_message")
+    key = str(uuid4())
+    client = await setup(
+        hass,
+        hass_ws_client,
+        options={
+            "notification_service": "notify.send_message",
+            "notification_target": "notify.previous_phone",
+        },
+        records=[item_data(id=key, expiry_date=dt_util.now().date().isoformat())],
+    )
+    manager = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+    await async_process_notifications(hass)
+    assert not manager.get_item(key).last_notifications
+    assert (await _call(client, "settings"))["result"]["capabilities"][
+        "native_status"
+    ] == "target_unavailable"
+    assert not (await _call(client, "test_notification"))["success"]
+
+    delivered = []
+
+    class TestDestination(NotifyEntity):
+        _attr_name = "Previous phone"
+        _attr_unique_id = "expiry-test-phone"
+
+        async def async_send_message(self, message, title=None):
+            delivered.append(message)
+
+    target = TestDestination()
+    await hass.data[DATA_COMPONENT].async_add_entities([target])
+    await hass.async_block_till_done()
+    assert target.entity_id == "notify.previous_phone"
+    await async_process_notifications(hass)
+    await async_process_notifications(hass)
+    assert len(delivered) == 1 and "expires today" in delivered[0]
+    assert set(manager.get_item(key).last_notifications) == {"expiry"}

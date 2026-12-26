@@ -57,6 +57,7 @@ const NATIVE = {
   unconfigured: "No notification service configured",
   unavailable: "The notification service is unavailable",
   missing_target: "Choose a notify entity in Options",
+  target_unavailable: "The notify entity is missing or unavailable",
   failed: "Last notification failed. Check the service and target",
   ready: "Built-in notifications ready",
 };
