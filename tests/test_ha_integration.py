@@ -79,8 +79,8 @@ async def test_real_options_http(hass, installed, hass_client, hass_ws_client):
     again = await open_options()
     assert (
         next(f for f in again["data_schema"] if f["name"] == "default_warning_thresholds")[
-            "default"
-        ]
+            "description"
+        ]["suggested_value"]
         == "30, 7, 0"
     )
     saved = await client.post(
@@ -94,6 +94,20 @@ async def test_real_options_http(hass, installed, hass_client, hass_ws_client):
     await ws.send_json_auto_id({"type": "expiry_tracker/test_notification"})
     assert (await ws.receive_json())["success"]
     assert len(calls) == 1 and "Test notification" in calls[0]["message"]
+
+    # A real frontend removes cleared text fields from the submitted mapping.
+    clear_form = await open_options()
+    submitted = {
+        key: value
+        for key, value in data.items()
+        if key not in {"default_warning_thresholds", "notification_service", "notification_target"}
+    }
+    cleared = await client.post(url + "/" + clear_form["flow_id"], json=submitted)
+    assert (await cleared.json())["type"] == "create_entry"
+    await hass.async_block_till_done()
+    assert installed.options["notification_service"] == ""
+    assert installed.options["notification_target"] == ""
+    assert installed.options["default_warning_thresholds"] == []
 
 
 async def test_query_handlers_run_on_loop(hass, installed, monkeypatch):

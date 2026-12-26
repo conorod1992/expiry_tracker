@@ -77,7 +77,7 @@ class ExpiryTrackerOptionsFlow(config_entries.OptionsFlow):
             data = dict(user_input)
             try:
                 data[CONF_DEFAULT_WARNING_THRESHOLDS] = parse_thresholds(
-                    data[CONF_DEFAULT_WARNING_THRESHOLDS]
+                    data.get(CONF_DEFAULT_WARNING_THRESHOLDS, "")
                 )
             except ValueError:
                 errors[CONF_DEFAULT_WARNING_THRESHOLDS] = "invalid_thresholds"
@@ -103,18 +103,13 @@ class ExpiryTrackerOptionsFlow(config_entries.OptionsFlow):
             vol.Required(
                 CONF_SHOW_PANEL, default=options.get(CONF_SHOW_PANEL, DEFAULT_SHOW_PANEL)
             ): bool,
-            vol.Required(CONF_DEFAULT_WARNING_THRESHOLDS, default=thresholds): str,
+            vol.Optional(CONF_DEFAULT_WARNING_THRESHOLDS): str,
             vol.Required(
                 CONF_DEFAULT_URGENT_DAYS,
                 default=options.get(CONF_DEFAULT_URGENT_DAYS, DEFAULT_URGENT_DAYS),
             ): vol.All(vol.Coerce(int), vol.Range(min=0, max=36500)),
-            vol.Optional(
-                CONF_NOTIFICATION_SERVICE,
-                default=options.get(CONF_NOTIFICATION_SERVICE, DEFAULT_NOTIFICATION_SERVICE),
-            ): str,
-            vol.Optional(
-                CONF_NOTIFICATION_TARGET, default=options.get(CONF_NOTIFICATION_TARGET, "")
-            ): str,
+            vol.Optional(CONF_NOTIFICATION_SERVICE): str,
+            vol.Optional(CONF_NOTIFICATION_TARGET): str,
         }
         schema[
             vol.Required(
@@ -133,8 +128,21 @@ class ExpiryTrackerOptionsFlow(config_entries.OptionsFlow):
                     default=options.get(CONF_USE_REMINDERS, DEFAULT_USE_REMINDERS),
                 )
             ] = bool
+        # The frontend omits cleared strings. A schema default would reinsert
+        # yesterday's destination, and a required string would reject an empty schedule.
+        suggestions = (
+            user_input
+            if user_input is not None
+            else {
+                CONF_DEFAULT_WARNING_THRESHOLDS: thresholds,
+                CONF_NOTIFICATION_SERVICE: options.get(
+                    CONF_NOTIFICATION_SERVICE, DEFAULT_NOTIFICATION_SERVICE
+                ),
+                CONF_NOTIFICATION_TARGET: options.get(CONF_NOTIFICATION_TARGET, ""),
+            }
+        )
         return self.async_show_form(
             step_id="init",
-            data_schema=self.add_suggested_values_to_schema(vol.Schema(schema), user_input),
+            data_schema=self.add_suggested_values_to_schema(vol.Schema(schema), suggestions),
             errors=errors,
         )

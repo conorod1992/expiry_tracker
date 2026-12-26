@@ -318,13 +318,13 @@ A **Cancel / end** action archives the item and records the cancellation. It nee
 
 # Notifications
 
-In **Settings → Devices & services → Expiry Tracker**, open the integration options. Defaults apply to new items. Enter warning offsets such as `90, 30, 7` in days, from 0 to 36,500. Leave the field blank for no advance warnings.
+Open **Settings → Devices & services → Expiry Tracker** and choose the **Configure** gear beside the integration entry. You can also reach this page from **Open settings** in the sidebar's delivery section. Defaults apply to new items. Enter warning offsets such as `90, 30, 7` in days, from 0 to 36,500. Leave the field blank for no advance warnings.
 
 For built-in notifications, enter a Home Assistant `notify` action such as `notify.mobile_app_my_phone`. If using `notify.send_message`, enter a notify entity such as `notify.my_phone` as the target. For other notify actions, use the optional target supported by that action. Leave the action blank to turn off built-in delivery.
 
 Administrators can expand the delivery status in the sidebar and choose **Send test** or **Test built-in fallback**. The test uses a fixed message and the saved destination. A successful call means Home Assistant accepted it. Check the receiving device too.
 
-Expiry Tracker checks at startup and hourly. It sends the most relevant enabled milestone, including warning, opening, urgent and expiry notifications. Dismissing a stage suppresses its first and repeating alerts. A new stage or renewal can notify again.
+Expiry Tracker checks at startup and hourly. It sends the most relevant enabled milestone, including warning, opening, urgent and expiry notifications. Dismissing a stage suppresses its first and repeating alerts. **Undo dismissal** rearms that stage. A new stage or renewal can notify again.
 
 Delivery receipts are saved in groups of up to 25 successful sends and at the end of each sweep. Failed calls remain eligible for retry while the event is current. If a restart or storage fault interrupts a batch, alerts already sent in that batch may repeat. Notification providers and Home Assistant storage do not share a transaction.
 
@@ -445,7 +445,7 @@ For changes to an existing record, `expected_revision` is optional for compatibi
 
 ## Choose what to share
 
-1. Open **Settings → Devices & services → Expiry Tracker**. **Allow Assist to read shared items** is on by default. Turn it off to disable all Expiry Tracker tools.
+1. Open **Settings → Devices & services → Expiry Tracker → Configure**. **Allow Assist to read shared items** is on by default. Turn it off to disable all Expiry Tracker tools.
 2. As an administrator, edit each item you want Assist to see and tick **Share this item with Assist**. This defaults to off for existing items on upgrade and for new items created in the panel. An empty result after upgrading may mean you haven't shared anything yet.
 3. Select the **Assist** API in a compatible conversation agent. Start a fresh conversation if the agent caches its tool list. Ask “Which of my shared items expire in the next six months?”
 
@@ -486,7 +486,7 @@ Use `view` to select `all`, `next_expiry`, `next_actionable`, `expiring_this_yea
 
 ## Enable administrator changes
 
-**Writes are off by default.** Enable both the read option and **Allow administrators to add, edit and remove shared items with LLM tools**. In the conversation agent select the **Home Assistant** management API on Core 2026.12, or **Expiry Tracker management** on tested earlier versions (2026.8 and 2026.10). The management API includes the read tools. Check the other powers granted by your selected API before enabling it for a trusted agent.
+**Writes are off by default.** Enable both the read option and **Allow administrators to add, edit and remove shared items with LLM tools**. In the conversation agent select the **Home Assistant** management API on Core 2026.12, or **Expiry Tracker management** on tested earlier versions (2026.8 and 2026.10). The management API includes the read tools. Select it on its own on earlier Core versions to avoid duplicate, namespaced read tools. Check the other powers granted by your selected API before enabling it for a trusted agent.
 
 1. For an edit or removal, search first. If several records match, ask which one to use. Supply the returned `id` as `item_id`.
 2. The first call creates a proposal. Review the exact item, proposed changes and any permanent deletion. Creating an item through Assist shares it with Assist.
@@ -625,7 +625,7 @@ The [validation workflow](.github/workflows/validate.yml) installs separate pinn
 | 2026.10.4 | Full suite, static checks, Node behaviour tests and Reminders compatibility |
 | 2026.12.3 | Tests independent of the older fixture plugin, static checks and live Home Assistant with Chromium |
 
-For the live suite, use a fresh environment with `requirements/ha-2026.12.txt`. Run `python -m playwright install --with-deps chromium --only-shell` and then `python tests_live/smoke.py`. Optionally pass a screenshot output directory. It uses a temporary local configuration and synthetic users. An intentional storage write failure is logged and checked before reload.
+For the live suite, use a fresh environment with `requirements/ha-2026.12.txt`. Run `python -m playwright install --with-deps chromium --only-shell` and then `python tests_live/smoke.py`. Optionally pass a screenshot output directory. It uses a temporary local configuration and synthetic users. The suite tests the actual Configure dialog, injects a write failure and verifies that a bad migration, empty file or quarantined file blocks reconciliation until the backup is restored.
 
 Keep each Core, matching frontend and compatible fixture dependencies together when refreshing the pins. Resolve upgrades in a clean environment, run `pip check` and repeat the corresponding workflow jobs.
 

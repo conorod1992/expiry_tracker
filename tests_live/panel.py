@@ -493,3 +493,49 @@ async def large_lists(page, manager, out):
     finally:
         async with manager._lock:
             await manager._commit(original)
+
+
+async def options_dialog(page, origin, entry, hass, out):
+    """Check that the actual HA integration page leads to a usable options dialog."""
+    await page.goto(origin + "/expiry-tracker", wait_until="domcontentloaded")
+    delivery = page.locator(PANEL + " #delivery")
+    await delivery.locator("summary").click(timeout=30000)
+    await delivery.get_by_role("link", name="Open settings").click()
+
+    configure = page.get_by_role("button", name="Configure", exact=True)
+    threshold = page.locator("input[name=default_warning_thresholds]")
+    service = page.locator("input[name=notification_service]")
+    target = page.locator("input[name=notification_target]")
+    urgent = page.get_by_role("spinbutton", name="Default urgent threshold")
+    submit = page.get_by_role("button", name="Submit", exact=True)
+    finish = page.get_by_role("button", name="Finish", exact=True)
+    await configure.click(timeout=20000)
+    await expect(service).to_have_value("notify.test_expiry")
+    await expect(target).to_have_value("fixture")
+    await expect(threshold).to_have_value("")
+    await threshold.fill("0, 7, 30")
+    await urgent.fill("0")
+    await service.clear()
+    await target.clear()
+    await submit.click()
+    await finish.click()
+    await hass.async_block_till_done()
+    assert entry.options["default_warning_thresholds"] == [30, 7, 0]
+    assert entry.options["notification_service"] == entry.options["notification_target"] == ""
+    await configure.click()
+    await expect(threshold).to_have_value("30, 7, 0")
+    await expect(urgent).to_have_value("0")
+    await expect(service).to_have_value("")
+    await expect(target).to_have_value("")
+    await threshold.clear()
+    await page.screenshot(path=out / "options.png")
+    await submit.click()
+    await finish.click()
+    await hass.async_block_till_done()
+    assert entry.options["default_warning_thresholds"] == []
+    assert entry.options["default_urgent_days"] == 0
+    assert entry.options["assist_read"] and entry.options["assist_write"]
+    await page.goto(origin + "/expiry-tracker", wait_until="domcontentloaded")
+    await expect(delivery).to_contain_text("No notification service configured", timeout=30000)
+    assert not page.errors, page.errors
+    _LOGGER.info("Sidebar to Configure, omitted fields, zero thresholds and ready status passed")

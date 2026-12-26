@@ -104,6 +104,8 @@ async def _setup_frontend(hass: HomeAssistant, entry: ExpiryTrackerConfigEntry) 
         hass.data[_FRONTEND] = True
     frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
     if entry.options.get(CONF_SHOW_PANEL, DEFAULT_SHOW_PANEL):
+        # A config_panel_domain would redirect Home Assistant's Configure button
+        # back to the sidebar, hiding the actual options flow from administrators.
         await panel_custom.async_register_panel(
             hass,
             frontend_url_path=PANEL_URL,
@@ -112,5 +114,4 @@ async def _setup_frontend(hass: HomeAssistant, entry: ExpiryTrackerConfigEntry) 
             sidebar_icon="mdi:calendar-alert",
             module_url=f"{PANEL_STATIC_URL}/expiry-tracker-dashboard.js",
             require_admin=False,
-            config_panel_domain=DOMAIN,
         )

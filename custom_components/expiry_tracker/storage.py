@@ -13,9 +13,19 @@ from .const import STORAGE_KEY, STORAGE_MINOR_VERSION, STORAGE_VERSION
 from .models import ExpiryItem
 
 
-def _quarantined(path: str) -> bool:
+def _verify_new_store(path: str) -> None:
+    """Distinguish a first install from a quarantined or unreadable collection."""
     file = Path(path)
-    return any(file.parent.glob(file.name + ".corrupt.*"))
+    if any(file.parent.glob(file.name + ".corrupt.*")):
+        raise ValueError(
+            "Expiry Tracker data was quarantined by Home Assistant. Restore a backup before enabling tracking."
+        )
+    # Core also returns None for an existing empty JSON object. Treating that
+    # as a new installation could cause recovery to prune all remote reminders.
+    if file.exists():
+        raise ValueError(
+            "An existing Expiry Tracker file contains no usable records. Check backups."
+        )
 
 
 async def _migrate(old_major: int, old_minor: int, old_data: dict[str, Any]) -> dict[str, Any]:
@@ -63,10 +73,7 @@ class ExpiryTrackerStorage:
     async def async_load(self) -> list[dict[str, Any]]:
         data = await self._store.async_load()
         if data is None:
-            if await self._hass.async_add_executor_job(_quarantined, self._store.path):
-                raise ValueError(
-                    "Expiry Tracker data was quarantined by Home Assistant. Restore a backup before enabling tracking."
-                )
+            await self._hass.async_add_executor_job(_verify_new_store, self._store.path)
             return []
         if not isinstance(data, dict) or not isinstance(data.get("items"), list):
             raise ValueError("Expiry Tracker storage has an invalid top-level structure")

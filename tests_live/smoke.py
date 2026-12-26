@@ -12,18 +12,20 @@ import tempfile
 import time
 from datetime import timedelta
 from pathlib import Path
+from unittest import TestCase
 from unittest.mock import patch
 
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 from homeassistant import bootstrap, loader
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_READ_ONLY
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import llm
 from homeassistant.util import dt as dt_util
 from homeassistant.util.file import WriteError
-from panel import exercise, open_panel
+from panel import exercise, open_panel, options_dialog
 from playwright.async_api import async_playwright
 
 BASE = Path(__file__).resolve().parents[1]
@@ -78,8 +80,8 @@ async def options(hass, entry, origin, admin):
         form = await submit(url, {"handler": entry.entry_id})
         assert (
             next(row for row in form["data_schema"] if row["name"] == "default_warning_thresholds")[
-                "default"
-            ]
+                "description"
+            ]["suggested_value"]
             == "60, 12, 0"
         )
         args["default_warning_thresholds"] = ""
@@ -211,10 +213,15 @@ async def fixture(hass):
         await create("Water filter", 45, "Custom supplies", requires_action=False)
         await hass.async_block_till_done()
         proposal = await test_tools(hass, admin, viewer)
-        with patch.object(
-            manager._storage._store,
-            "_async_write_data",
-            side_effect=WriteError("simulated write failure"),
+        with (
+            TestCase().assertLogs(
+                "homeassistant.helpers.storage", level="ERROR"
+            ) as expected_write_error,
+            patch.object(
+                manager._storage._store,
+                "_async_write_data",
+                side_effect=WriteError("simulated write failure"),
+            ),
         ):
             try:
                 await create("Should not be saved", 100, "Other")
@@ -222,6 +229,7 @@ async def fixture(hass):
                 assert "verify" in str(error)
             else:
                 raise AssertionError("Store failure did not reach caller")
+        assert any("simulated write failure" in message for message in expected_write_error.output)
         assert len(manager.list_items()) == len(await manager._storage.async_load()) == 4
         _LOGGER.info("Injected write failure stayed out of memory and storage")
         await manager.async_update_item(sample.id, {"important": True})
@@ -236,6 +244,7 @@ async def fixture(hass):
                 page = await open_panel(browser, origin, login, out)
                 reader = await open_panel(browser, origin, await tokens(hass, viewer, origin), out)
                 await exercise(page, reader, manager, sample, hass, deliveries, proposal, out)
+                await options_dialog(page, origin, entry, hass, out)
             finally:
                 await browser.close()
         await hass.async_block_till_done()
@@ -244,6 +253,65 @@ async def fixture(hass):
         await hass.async_block_till_done()
         assert entry.runtime_data.get_item(sample.id).name == sample.name
         _LOGGER.info("Browser and reload passed")
+        await verify_storage_recovery(hass, entry, sample.id)
+
+
+async def verify_storage_recovery(hass, entry, sample_id):
+    """Use only the synthetic configuration created in main, after the browser is closed."""
+    from custom_components import expiry_tracker
+
+    path = Path(entry.runtime_data._storage._store.path)
+    assert path.parent == Path(hass.config.config_dir) / ".storage"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    backup = await asyncio.to_thread(path.read_bytes)
+    legacy = {
+        "version": 1,
+        "minor_version": 1,
+        "key": "expiry_tracker.items",
+        "data": {"items": [{"name": "Broken record", "id": "invalid"}]},
+    }
+
+    with (
+        TestCase().assertLogs(level="ERROR") as expected_load_errors,
+        patch.object(expiry_tracker, "async_setup_reminders") as setup_reminders,
+    ):
+        for payload in (json.dumps(legacy).encode(), b"{}", b'{"damaged":'):
+            await asyncio.to_thread(path.write_bytes, payload)
+            assert not await hass.config_entries.async_reload(entry.entry_id)
+            await hass.async_block_till_done()
+            assert entry.state is ConfigEntryState.SETUP_ERROR
+            setup_reminders.assert_not_awaited()
+            if payload == b'{"damaged":':
+                # HA quarantines malformed JSON. Subsequent loads must also fail.
+                quarantined = await asyncio.to_thread(
+                    lambda: list(path.parent.glob(path.name + ".corrupt.*"))
+                )
+                assert len(quarantined) == 1
+                assert await asyncio.to_thread(quarantined[0].read_bytes) == payload
+                assert not await hass.config_entries.async_reload(entry.entry_id)
+                assert entry.state is ConfigEntryState.SETUP_ERROR
+                setup_reminders.assert_not_awaited()
+            else:
+                assert await asyncio.to_thread(path.read_bytes) == payload
+    unexpected = [
+        r.getMessage()
+        for r in expected_load_errors.records
+        if r.name
+        not in {
+            "custom_components.expiry_tracker",
+            "homeassistant.helpers.storage",
+            "homeassistant.util.json",
+        }
+    ]
+    assert not unexpected, unexpected
+    await asyncio.to_thread(path.write_bytes, backup)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.get_item(sample_id).id == sample_id
+    assert len(entry.runtime_data.list_items()) == 4
+    _LOGGER.info(
+        "Damaged migration, empty and quarantined data stopped before reconciliation. Backup restored."
+    )
 
 
 async def main():
