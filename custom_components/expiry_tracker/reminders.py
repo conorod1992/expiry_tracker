@@ -258,19 +258,13 @@ class ReminderBackend:
         ids = [self._id(row) for row in rows if self._id(row)]
         if len(set(ids)) != len(ids):
             raise ValueError("Overlapping Reminders pages")
-        owned = [
+        return [
             r
             for r in rows
             if r.get("source") == REMINDERS_SOURCE
             and r.get("user_id", self.owner_user_id) == self.owner_user_id
             and (item_id is None or r.get("source_id") == item_id)
         ]
-        if any(
-            not self._id(row) or not isinstance(row.get("source_id"), str) or not row["source_id"]
-            for row in owned
-        ):
-            raise ValueError("Incomplete identity on an owned reminder")
-        return owned
 
     async def async_healthy(self) -> bool:
         """Service registration outlives the companion's runtime."""
@@ -292,8 +286,9 @@ class ReminderBackend:
         return value.strftime("%Y-%m-%d %H:%M:%S")
 
     async def _delete(self, row: dict[str, Any]) -> None:
-        if reminder_id := self._id(row):
-            await self._call("delete", {"reminder_id": reminder_id})
+        if not (reminder_id := self._id(row)):
+            raise ValueError("An owned reminder is missing its ID")
+        await self._call("delete", {"reminder_id": reminder_id})
 
     async def _sync(self, item: ExpiryItem, existing: list[dict[str, Any]]) -> None:
         expected = self._milestones(item)
@@ -426,13 +421,15 @@ class ReminderBackend:
                     "Could not list Expiry Tracker reminders for removal", exc_info=True
                 )
                 return False
-            self.pending_delete_ids = {row["source_id"] for row in rows}
+            # Removing the entire owner/source also covers legacy records without
+            # an item reference. Only identifiable item IDs can gate native delivery.
+            self.pending_delete_ids = {str(row.get("source_id") or "") for row in rows}
             failed: set[str] = set()
             for row in rows:
                 try:
                     await self._delete(row)
                 except Exception:
-                    failed.add(row["source_id"])
+                    failed.add(str(row.get("source_id") or ""))
                     _LOGGER.warning("Could not remove an Expiry Tracker reminder", exc_info=True)
             self.pending_delete_ids = failed
             return not failed
@@ -466,8 +463,15 @@ class ReminderBackend:
                 return False
             groups: dict[str, list[dict[str, Any]]] = {}
             for row in remote:
-                if isinstance(row.get("source_id"), str):
-                    groups.setdefault(row["source_id"], []).append(row)
+                # A collection-wide diff can prune unrelated records. Never compute
+                # it from an incomplete snapshot, even if a single-row repair is safe.
+                source_id = row.get("source_id")
+                if not self._id(row) or not isinstance(source_id, str) or not source_id:
+                    _LOGGER.warning(
+                        "Incomplete identity on an owned reminder. Skipping reconciliation"
+                    )
+                    return False
+                groups.setdefault(source_id, []).append(row)
             # Setup invokes this only after a complete, validated local load.
             if not self.manager.active:
                 return False

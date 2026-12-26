@@ -580,3 +580,15 @@ async def test_incomplete_owned_identity_never_prunes_or_creates(backend, record
     adapter._call = call
     assert not await adapter.async_reconcile_all()
     assert calls == ["list"]
+
+
+async def test_cannot_report_successful_cleanup_without_a_remote_id(backend):
+    adapter, _ = backend
+
+    async def call(service, data, *, response=False):
+        assert service == "list"
+        return {"reminders": [{"source": "expiry_tracker", "source_id": "local"}]}
+
+    adapter._call = call
+    assert not await adapter.async_remove_all()
+    assert adapter.pending_delete_ids == {"local"}
