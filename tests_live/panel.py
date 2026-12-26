@@ -94,6 +94,16 @@ async def widths(page, admin, out):
     for width, height in [(1440, 975), (768, 1024), (390, 844), (320, 740)]:
         await page.set_viewport_size({"width": width, "height": height})
         await expect(panel.locator(".title-button").first).to_be_visible()
+        search = panel.locator("[data-filter=search]")
+        hint = await search.evaluate("""input => {
+          const style = getComputedStyle(input, '::placeholder');
+          const context = document.createElement('canvas').getContext('2d');
+          context.font = style.font;
+          const box = getComputedStyle(input);
+          const room = input.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight);
+          return [input.placeholder, context.measureText(input.placeholder).width, room];
+        }""")
+        assert ("alias" in hint[0]) == admin and hint[1] <= hint[2], (width, hint)
         await page.screenshot(path=out / f"{'admin' if admin else 'viewer'}-{width}.png")
         bounds = await panel.evaluate("""el=>{
           const root=el.shadowRoot, title=root.querySelector('.item-title');
@@ -295,12 +305,22 @@ async def batches(page, manager, hass, out):
     await selector.select_option("Custom supplies")
     await expect(panel.locator(".item-card")).to_have_count(1)
     await expect(panel.locator("[data-action=bulk-close]")).to_have_count(0)
+    # A remote edit can remove the last member of the category being viewed.
+    # The select must still describe the filter that produced zero rows.
+    concurrent = next(i for i in manager.list_items() if i.name == "Water filter")
+    await manager.async_update_item(concurrent.id, {"category": "Temporary category"})
+    await expect(panel.locator("#results-count")).to_have_text("0 items")
+    await expect(selector).to_have_value("Custom supplies")
+    await selector.select_option("")
+    await expect(selector.locator('option[value="Custom supplies"]')).to_have_count(0)
+    await expect(panel.locator(".item-card")).to_have_count(4)
+    await manager.async_update_item(concurrent.id, {"category": concurrent.category})
+    await expect(selector.locator('option[value="Temporary category"]')).to_have_count(0)
     await panel.locator("[data-action=clear-filters]").click()
     await expect(panel.locator(".item-card")).to_have_count(4)
     await panel.locator("[data-action=select-visible]").click()
     await panel.locator("[data-action=bulk-disable]").click()
     await expect(dialog.locator("li")).to_have_count(3)
-    concurrent = next(i for i in manager.list_items() if i.name == "Water filter")
     await manager.async_update_item(concurrent.id, {"notes": "new revision"})
     await dialog.locator("[type=submit]").click()
     await expect(panel.locator("#notice")).to_contain_text("1 failed")

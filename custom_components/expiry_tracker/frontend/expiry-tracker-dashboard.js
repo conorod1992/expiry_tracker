@@ -539,6 +539,7 @@ class ExpiryTrackerPanel extends HTMLElement {
     const key = field.dataset.filter;
     if (key && key !== "search") {
       this.filters[key] = field.type === "checkbox" ? field.checked : field.value;
+      if (key === "category") field.innerHTML = categoryOptions(this.settings, this.filters);
       this.filterChanged();
     } else if (field.dataset.selectItem && !this.stale) {
       const id = field.dataset.selectItem;

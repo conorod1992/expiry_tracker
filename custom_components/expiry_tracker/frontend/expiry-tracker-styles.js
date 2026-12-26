@@ -112,7 +112,7 @@ export const styles = /* css */ `
   .toolbar {gap:8px}
   .search {position:relative; flex:1}
   .search ha-icon {position:absolute;inset-inline-start:13px;top:50%;transform:translateY(-50%);color:var(--sub)}
-  .search input[type=search] {padding-inline-start:42px}
+  .search input[type=search] {padding-inline-start:42px;text-overflow:ellipsis}
   .filters {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 14px; align-items:end; margin-top:12px}
   .modes {display:flex;gap:5px; margin-top:12px}
   .modes button {background:transparent}

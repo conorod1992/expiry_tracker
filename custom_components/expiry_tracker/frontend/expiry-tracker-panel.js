@@ -42,7 +42,7 @@ export function overviewView(settings, filters, mode) {
     <div id="delivery">${deliveryView(settings)}</div>
     <div class="controls">
       <div class="toolbar">
-        <label class="search">${icon("magnify")}<input type="search" aria-label="Search items" placeholder="${settings.is_admin ? "Search names, aliases or categories" : "Search names or categories"}" data-filter="search" autocomplete="off"></label>
+        <label class="search">${icon("magnify")}<input type="search" aria-label="Search items" placeholder="${settings.is_admin ? "Name, alias or category" : "Name or category"}" data-filter="search" autocomplete="off"></label>
         ${button("filters", "Filters", "tune-variant", "secondary", 'aria-expanded="false" aria-controls="filters"')}
       </div>
       <div class="filters" id="filters" hidden>
@@ -86,11 +86,16 @@ export function overviewView(settings, filters, mode) {
   </section>`;
 }
 
-export const categoryOptions = (settings, filters) =>
-  options(
-    [["", "All categories"], ...settings.categories.map((cat) => [cat, cat])],
+export function categoryOptions(settings, filters) {
+  // Moving the last matching item must not silently show "All categories"
+  // while the list still filters on the previous category.
+  const values = new Set(settings.categories);
+  if (filters.category) values.add(filters.category);
+  return options(
+    [["", "All categories"], ...Array.from(values, (cat) => [cat, cat])],
     filters.category,
   );
+}
 
 export function summaryView(summary, locale, expanded = false) {
   const box = (
