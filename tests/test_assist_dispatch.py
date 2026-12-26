@@ -324,3 +324,31 @@ async def test_reject_stale_expired_unshared_and_invalid_changes(
     with pytest.raises(HomeAssistantError, match="expired"):
         await turn("remove_item", confirmation_id=pending["confirmation_id"])
     assert manager.get_item(record.id).name == "Latest"
+
+
+async def test_panel_approval_bound_to_requesting_administrator(
+    hass, enabled, hass_admin_user, hass_ws_client
+):
+    api = await llm.async_get_api(hass, ADMIN_API, context(hass_admin_user))
+    refresh = await hass.auth.async_create_refresh_token(
+        hass_admin_user, client_id="https://test.local/"
+    )
+    ws = await hass_ws_client(hass, hass.auth.async_create_access_token(refresh))
+    for decision in ("cancel", "approve"):
+        draft = await call(api, "add_item", name="Draft", expiry_date="2029-03-08")
+
+        async def panel(action, confirmation_id=draft["confirmation_id"]):
+            await ws.send_json_auto_id(
+                {
+                    "type": "expiry_tracker/proposal",
+                    "confirmation_id": confirmation_id,
+                    "action": action,
+                }
+            )
+            return await ws.receive_json()
+
+        response = await panel("review")
+        assert response["result"]["after"]["name"] == "Draft"
+        assert (await panel(decision))["success"]
+        assert not (await panel("approve"))["success"]
+    assert len(enabled.runtime_data.list_items()) == 1

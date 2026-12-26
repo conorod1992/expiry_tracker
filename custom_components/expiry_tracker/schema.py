@@ -1,5 +1,7 @@
 """Shared service and WebSocket field schemas."""
 
+from typing import Any
+
 from homeassistant.helpers import config_validation as cv
 
 from .compat import vol
@@ -15,7 +17,7 @@ _ACTION_TYPES = [
     "custom",
 ]
 
-CREATE_FIELDS = {
+CREATE_FIELDS: dict[Any, Any] = {
     vol.Required("name"): cv.string,
     vol.Required("expiry_date"): cv.string,
     vol.Optional("aliases", default=[]): vol.All(cv.ensure_list, [cv.string]),
@@ -50,4 +52,6 @@ CREATE_FIELDS = {
         None, vol.All(vol.Coerce(int), vol.Range(min=1, max=1200))
     ),
 }
-UPDATE_FIELDS = {vol.Optional(str(key.schema)): value for key, value in CREATE_FIELDS.items()}
+UPDATE_FIELDS: dict[Any, Any] = {
+    vol.Optional(str(key.schema)): value for key, value in CREATE_FIELDS.items()
+}

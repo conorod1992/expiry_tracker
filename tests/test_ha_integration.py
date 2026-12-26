@@ -35,7 +35,16 @@ def test_invalid_thresholds(raw):
         parse_thresholds(raw)
 
 
-async def test_real_options_http(hass, installed, hass_client):
+async def test_real_options_http(hass, installed, hass_client, hass_ws_client):
+    calls = []
+
+    async def sink(call):
+        calls.append(call.data)
+
+    hass.services.async_register("notify", "example", sink)
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": "expiry_tracker/settings"})
+    assert (await ws.receive_json())["result"]["capabilities"]["native_status"] == "unconfigured"
     client = await hass_client()
     url = "/api/config/config_entries/options/flow"
 
@@ -80,6 +89,11 @@ async def test_real_options_http(hass, installed, hass_client):
     assert (await saved.json())["type"] == "create_entry"
     await hass.async_block_till_done()
     assert installed.options["default_warning_thresholds"] == []
+    await ws.send_json_auto_id({"type": "expiry_tracker/settings"})
+    assert (await ws.receive_json())["result"]["capabilities"]["native_status"] == "ready"
+    await ws.send_json_auto_id({"type": "expiry_tracker/test_notification"})
+    assert (await ws.receive_json())["success"]
+    assert len(calls) == 1 and "Test notification" in calls[0]["message"]
 
 
 async def test_query_handlers_run_on_loop(hass, installed, monkeypatch):
