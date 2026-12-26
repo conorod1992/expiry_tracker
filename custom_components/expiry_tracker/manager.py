@@ -19,6 +19,7 @@ from .models import (
     RevisionConflict,
     utc_now_iso,
 )
+from .queries import ItemQuery, completion_at, matches_search
 
 
 class StorageProtocol(Protocol):
@@ -84,6 +85,10 @@ class ExpiryTrackerManager:
         migrated = False
         for record in records:
             item = ExpiryItem.from_dict(record)
+            if item.last_completed_at is None and (last := completion_at(item)):
+                # Preserve the last legacy completion before the bounded history rolls over.
+                item = replace(item, last_completed_at=last.isoformat().replace("+00:00", "Z"))
+                migrated = True
             if item.acknowledged and item.acknowledged_stage is None:
                 acknowledged_on = self._local_date(None)
                 if item.acknowledged_at:
@@ -199,14 +204,11 @@ class ExpiryTrackerManager:
         limit: int | None = 50,
         include_closed: bool = False,
     ) -> list[ExpiryItem]:
-        terms = query.casefold().split()
         scored: list[tuple[int, str, ExpiryItem]] = []
         for item in self._items.values():
             if item.closed and not include_closed:
                 continue
-            fields = [item.name, item.category, *item.aliases]
-            haystack = " ".join(fields).casefold()
-            if not all(term in haystack for term in terms):
+            if not matches_search(item, query):
                 continue
             score = (
                 0
@@ -236,28 +238,18 @@ class ExpiryTrackerManager:
         include_closed: bool = False,
         limit: int = 500,
     ) -> list[tuple[ExpiryItem, ExpiryState]]:
-        rows: list[tuple[ExpiryItem, ExpiryState]] = []
-        for item in self._items.values():
-            state = calculate_state(item, today)
-            if (
-                (not include_closed and item.closed)
-                or (enabled_only and not item.enabled)
-                or (category and item.category.casefold() != category.strip().casefold())
-                or (important_only and not item.important)
-            ):
-                continue
-            if (start and item.expiry_date < start) or (end and item.expiry_date > end):
-                continue
-            if (
-                (actionable_only and not state.requires_attention)
-                or (urgent_only and state.status != "urgent")
-                or (expired_only and state.status != "expired")
-            ):
-                continue
-            rows.append((item, state))
-        return sorted(
-            rows, key=lambda row: (row[0].expiry_date, row[0].name.casefold(), row[0].id)
-        )[:limit]
+        filters = ItemQuery(
+            start=start,
+            end=end,
+            actionable_only=actionable_only,
+            urgent_only=urgent_only,
+            expired_only=expired_only,
+            important_only=important_only,
+            category=category,
+            enabled=True if enabled_only else None,
+            closed=None if include_closed else False,
+        )
+        return filters.select(self._items.values(), today)[:limit]
 
     async def _replace_workflow(self, old: ExpiryItem, payload: dict[str, Any]) -> ExpiryItem:
         new = ExpiryItem.from_dict({**payload, "revision": old.revision + 1})

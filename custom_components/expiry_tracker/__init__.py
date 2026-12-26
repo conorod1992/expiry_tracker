@@ -23,6 +23,7 @@ from .const import (
     SIGNAL_UPDATED,
 )
 from .helpers import local_date
+from .llm import async_setup_tools
 from .manager import ExpiryTrackerManager
 from .notifications import async_setup_notifications
 from .reminder_recovery import async_setup_reminder_recovery
@@ -54,6 +55,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ExpiryTrackerConfigEntry
         async_register_websocket_commands(hass)
         hass.data[_WEBSOCKET] = True
     await async_register_services(hass)
+    await async_setup_tools(hass, entry)
     if unsubscribe := await async_setup_reminders(hass, entry, manager):
         entry.async_on_unload(unsubscribe)
     entry.async_on_unload(async_setup_reminder_recovery(hass, entry))
