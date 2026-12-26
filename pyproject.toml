@@ -9,17 +9,26 @@ authors = [{ name = "Conor" }]
 
 [project.optional-dependencies]
 dev = [
-  "homeassistant>=2026.8.0",
-  "home-assistant-frontend>=20260729.3",
-  "pytest>=8.4,<10",
-  "pytest-asyncio>=1.0,<2",
-  "pytest-homeassistant-custom-component>=0.13.351,<0.14",
-  "ruff>=0.16,<0.17",
-  "mypy>=1.19,<2",
+  "homeassistant==2026.10.4",
+  "home-assistant-frontend==20260930.5",
+  "pytest==9.0.3",
+  "pytest-asyncio==1.4.0",
+  "pytest-cov==7.1.0",
+  "pytest-homeassistant-custom-component==0.13.375",
+  "habluetooth==7.1.2",
+  "ruff==0.16.10",
+  "mypy==1.20.2",
 ]
+
+[tool.setuptools.packages.find]
+include = ["custom_components.expiry_tracker*"]
+
+[tool.setuptools.package-data]
+"custom_components.expiry_tracker" = ["*.json", "*.yaml", "translations/*.json", "frontend/*", "brand/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-q"
 
