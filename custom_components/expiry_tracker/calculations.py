@@ -148,3 +148,57 @@ def calculate_state(item: ExpiryItem, today: date) -> ExpiryState:
         requires_attention=requires_attention,
         renewal_outstanding=renewal_outstanding,
     )
+
+
+def renewal_dates(
+    item: ExpiryItem, today: date, new_expiry: date | None = None, new_opening: date | None = None
+) -> tuple[date, date | None]:
+    """Resolve the same dates for suggestions, previews, Assist and actual renewals."""
+    if item.closed:
+        raise ValueError("closed items must be reopened before they can be renewed")
+    if item.action_type == "cancel":
+        raise ValueError("Use Complete or Close for a cancellation")
+    if new_expiry is None:
+        if not item.recurrence_months:
+            raise ValueError("new_expiry_date is required when recurrence is not configured")
+        # Anchor every interval at the original date so February does not move a
+        # 31st-of-the-month renewal to the 28th for the rest of the year.
+        elapsed = (today.year - item.expiry_date.year) * 12 + today.month - item.expiry_date.month
+        periods = max(1, elapsed // item.recurrence_months)
+        new_expiry = add_months(item.expiry_date, periods * item.recurrence_months)
+        if new_expiry <= today:
+            new_expiry = add_months(item.expiry_date, (periods + 1) * item.recurrence_months)
+    if new_expiry == date.max:
+        raise ValueError("Expiry must be before 9999-12-31 to fit an all-day event")
+    if new_expiry <= item.expiry_date:
+        raise ValueError("new expiry date must be after the previous expiry date")
+    if item.actionable_mode == "date" and item.actionable_from is not None:
+        if new_opening is None:
+            new_opening = new_expiry - (item.expiry_date - item.actionable_from)
+        if new_opening > new_expiry:
+            raise ValueError("The opening date must be on or before the new expiry")
+    elif new_opening is not None:
+        raise ValueError("Only a fixed action window accepts a new opening date")
+    return new_expiry, new_opening
+
+
+def renewal_preview(
+    item: ExpiryItem, today: date, new_expiry: date | None = None, new_opening: date | None = None
+) -> dict[str, object]:
+    """Describe the next cycle without persisting or notifying."""
+    expiry, opening = renewal_dates(item, today, new_expiry, new_opening)
+    next_item = item.updated({"expiry_date": expiry, "actionable_from": opening})
+    state = calculate_state(next_item, today)
+    return {
+        "new_expiry_date": expiry.isoformat(),
+        "actionable_from": opening.isoformat() if opening else None,
+        "actionable_date": state.actionable_date.isoformat()
+        if item.requires_action and item.actionable_mode != "immediate"
+        else None,
+        "urgent_date": state.urgent_date.isoformat() if item.requires_action else None,
+        "warning_dates": [
+            subtract_days(expiry, days).isoformat() for days in item.warning_thresholds
+        ],
+        "status": state.status.value,
+        "historical": expiry <= today,
+    }

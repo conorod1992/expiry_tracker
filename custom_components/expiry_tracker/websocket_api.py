@@ -6,11 +6,11 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.components.websocket_api import ActiveConnection
 from homeassistant.core import HomeAssistant, callback
 
+from .compat import vol
 from .const import (
     BUILT_IN_CATEGORIES,
     CONF_DEFAULT_URGENT_DAYS,

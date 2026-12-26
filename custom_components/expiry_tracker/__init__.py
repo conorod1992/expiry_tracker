@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from homeassistant.components import frontend, panel_custom
-from homeassistant.components.http import StaticPathConfig  # type: ignore[attr-defined]
+from homeassistant.components.http.server import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
@@ -46,7 +46,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ExpiryTrackerConfigEntry
         await manager.async_load()
     except Exception as err:
         raise ConfigEntryError(
-            "Expiry Tracker storage could not be loaded; stored data was not changed"
+            "Expiry Tracker could not load its records. Check Repairs and restore a backup if necessary."
         ) from err
     entry.runtime_data = manager
     entry.async_on_unload(entry.add_update_listener(_options_updated))
@@ -67,6 +67,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ExpiryTrackerConfigEntr
     result = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not result:
         return False
+    await entry.runtime_data.async_stop()
     await async_cleanup_reminders(hass, remove_remote=entry.disabled_by is not None)
     frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
     async_unregister_services(hass)

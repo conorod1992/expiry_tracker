@@ -6,12 +6,19 @@ import asyncio
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from typing import Any, Protocol
 
-from .calculations import AttentionStage, ExpiryState, add_months, calculate_state
+from .calculations import AttentionStage, ExpiryState, calculate_state, renewal_dates
 from .const import MAX_HISTORY
-from .models import DuplicateItemIdError, ExpiryItem, ItemNotFoundError, utc_now_iso
+from .models import (
+    DuplicateItemIdError,
+    ExpiryItem,
+    ItemNotFoundError,
+    RevisionConflict,
+    utc_now_iso,
+)
 
 
 class StorageProtocol(Protocol):
@@ -55,6 +62,10 @@ class ExpiryTrackerManager:
         self._local_date = local_date
         self._items: dict[str, ExpiryItem] = {}
         self._lock = asyncio.Lock()
+        self.delivery_lock = asyncio.Lock()
+        self.active = True
+        self.delivery_error = False
+        self.storage_error = False
         self._change_listener: Callable[[str, ExpiryItem | None], Awaitable[None]] | None = None
 
     def set_change_listener(
@@ -94,29 +105,49 @@ class ExpiryTrackerManager:
             await self._storage.async_save(self._snapshot())
 
     def _snapshot(self) -> list[dict[str, Any]]:
-        return [item.to_dict() for item in sorted(self._items.values(), key=lambda row: row.id)]
+        return [item.to_dict() for item in self._items.values()]
 
-    async def _save(self) -> None:
-        await self._storage.async_save(self._snapshot())
+    async def async_stop(self) -> None:
+        """Reject late writers and wait for an in-progress durable save before reload."""
+        self.active = False
+        async with self._lock:
+            self._change_listener = None
+
+    async def _commit(self, items: dict[str, ExpiryItem]) -> None:
+        """Publish only verified saves. All callers hold the write lock."""
+        if not self.active:
+            raise ValueError("Expiry Tracker is reloading. Please retry.")
+        try:
+            await self._storage.async_save([item.to_dict() for item in items.values()])
+        except Exception:
+            self.storage_error = True
+            raise
+        self.storage_error = False
+        self._items = items
         self._notify()
+
+    def _checked(self, item_id: str, expected_revision: int | None) -> ExpiryItem:
+        item = self.get_item(item_id)
+        if expected_revision is not None and item.revision != expected_revision:
+            raise RevisionConflict(
+                "This item changed in another session. Review the latest version before saving."
+            )
+        return item
 
     async def async_create_item(self, data: Mapping[str, Any]) -> ExpiryItem:
         item = ExpiryItem.create(data)
         async with self._lock:
             if item.id in self._items:
                 raise DuplicateItemIdError(item.id)
-            self._items[item.id] = item
-            try:
-                await self._save()
-            except Exception:
-                self._items.pop(item.id, None)
-                raise
+            await self._commit({**self._items, item.id: item})
         await self._changed("create", item)
         return item
 
-    async def async_update_item(self, item_id: str, changes: Mapping[str, Any]) -> ExpiryItem:
+    async def async_update_item(
+        self, item_id: str, changes: Mapping[str, Any], *, expected_revision: int | None = None
+    ) -> ExpiryItem:
         async with self._lock:
-            old = self.get_item(item_id)
+            old = self._checked(item_id, expected_revision)
             new = old.updated(changes)
             attention_changed = any(
                 getattr(old, field) != getattr(new, field) for field in _ATTENTION_STATE_FIELDS
@@ -124,7 +155,7 @@ class ExpiryTrackerManager:
             notifications_changed = any(
                 getattr(old, field) != getattr(new, field) for field in _NOTIFICATION_STATE_FIELDS
             )
-            if attention_changed or notifications_changed:
+            if attention_changed or notifications_changed or old.enabled != new.enabled:
                 payload = new.to_dict()
                 if attention_changed:
                     payload.update(
@@ -136,25 +167,20 @@ class ExpiryTrackerManager:
                     )
                 if notifications_changed:
                     payload["last_notifications"] = {}
+                payload["schedule_revision"] = old.schedule_revision + 1
                 new = ExpiryItem.from_dict(payload)
-            self._items[item_id] = new
-            try:
-                await self._save()
-            except Exception:
-                self._items[item_id] = old
-                raise
+            await self._commit({**self._items, item_id: new})
         await self._changed("update", new)
         return new
 
-    async def async_delete_item(self, item_id: str) -> ExpiryItem:
+    async def async_delete_item(
+        self, item_id: str, *, expected_revision: int | None = None
+    ) -> ExpiryItem:
         async with self._lock:
-            old = self.get_item(item_id)
-            del self._items[item_id]
-            try:
-                await self._save()
-            except Exception:
-                self._items[item_id] = old
-                raise
+            old = self._checked(item_id, expected_revision)
+            remaining = self._items.copy()
+            del remaining[item_id]
+            await self._commit(remaining)
         await self._changed("delete", old)
         return old
 
@@ -216,7 +242,7 @@ class ExpiryTrackerManager:
             if (
                 (not include_closed and item.closed)
                 or (enabled_only and not item.enabled)
-                or (category and item.category != category)
+                or (category and item.category.casefold() != category.strip().casefold())
                 or (important_only and not item.important)
             ):
                 continue
@@ -234,13 +260,8 @@ class ExpiryTrackerManager:
         )[:limit]
 
     async def _replace_workflow(self, old: ExpiryItem, payload: dict[str, Any]) -> ExpiryItem:
-        new = ExpiryItem.from_dict(payload)
-        self._items[old.id] = new
-        try:
-            await self._save()
-        except Exception:
-            self._items[old.id] = old
-            raise
+        new = ExpiryItem.from_dict({**payload, "revision": old.revision + 1})
+        await self._commit({**self._items, old.id: new})
         return new
 
     async def async_acknowledge(
@@ -248,9 +269,11 @@ class ExpiryTrackerManager:
         item_id: str,
         acknowledged: bool = True,
         stage: AttentionStage | str | None = None,
+        *,
+        expected_revision: int | None = None,
     ) -> ExpiryItem:
         async with self._lock:
-            old = self.get_item(item_id)
+            old = self._checked(item_id, expected_revision)
             if old.closed:
                 raise ValueError("closed items cannot be acknowledged")
             selected_stage = AttentionStage(stage) if stage is not None else None
@@ -258,7 +281,7 @@ class ExpiryTrackerManager:
                 current_stage = calculate_state(old, self._local_date(None)).attention_stage
                 if selected_stage is None:
                     selected_stage = current_stage
-                if selected_stage is None or selected_stage != current_stage:
+                if not old.enabled or selected_stage is None or selected_stage != current_stage:
                     raise ValueError("only the active attention stage can be acknowledged")
             acknowledged_stage: str | None = None
             if acknowledged:
@@ -275,6 +298,7 @@ class ExpiryTrackerManager:
                 {
                     **old.to_dict(),
                     "acknowledged": acknowledged,
+                    "schedule_revision": old.schedule_revision + 1,
                     "acknowledged_stage": acknowledged_stage,
                     "acknowledged_at": now if acknowledged else None,
                     "history": [*old.history, event][-MAX_HISTORY:],
@@ -284,27 +308,50 @@ class ExpiryTrackerManager:
         await self._changed("acknowledge", item)
         return item
 
-    async def async_renew(self, item_id: str, new_expiry_date: date | None = None) -> ExpiryItem:
+    async def async_complete(
+        self,
+        item_id: str,
+        new_expiry_date: date | None = None,
+        *,
+        new_actionable_from: date | None = None,
+        expected_revision: int | None = None,
+    ) -> ExpiryItem:
+        """Apply the configured action, including a typed cancellation."""
+        item = self._checked(item_id, expected_revision)
+        if item.closed or not item.requires_action:
+            raise ValueError("Only open items with an action can be completed")
+        if item.action_type == "cancel":
+            if new_expiry_date is not None or new_actionable_from is not None:
+                raise ValueError("A cancellation cannot set a new date")
+            return await self.async_close(
+                item_id, "Marked as cancelled", completion=True, expected_revision=item.revision
+            )
+        return await self.async_renew(
+            item_id,
+            new_expiry_date,
+            new_actionable_from=new_actionable_from,
+            expected_revision=item.revision,
+        )
+
+    async def async_renew(
+        self,
+        item_id: str,
+        new_expiry_date: date | None = None,
+        *,
+        new_actionable_from: date | None = None,
+        expected_revision: int | None = None,
+    ) -> ExpiryItem:
         async with self._lock:
-            old = self.get_item(item_id)
-            if old.closed:
-                raise ValueError("closed items must be reopened before they can be renewed")
-            if new_expiry_date is None:
-                if old.recurrence_months is None:
-                    raise ValueError(
-                        "new_expiry_date is required when recurrence is not configured"
-                    )
-                new_expiry_date = add_months(old.expiry_date, old.recurrence_months)
-                today = self._local_date(None)
-                while new_expiry_date <= today:
-                    new_expiry_date = add_months(new_expiry_date, old.recurrence_months)
-            if new_expiry_date <= old.expiry_date:
-                raise ValueError("new expiry date must be after the previous expiry date")
+            old = self._checked(item_id, expected_revision)
+            new_expiry_date, new_actionable_from = renewal_dates(
+                old, self._local_date(None), new_expiry_date, new_actionable_from
+            )
             now = utc_now_iso()
             history = [
                 *old.history,
                 {
                     "type": "renewed",
+                    "completion": old.action_type,
                     "at": now,
                     "previous_expiry_date": old.expiry_date.isoformat(),
                     "new_expiry_date": new_expiry_date.isoformat(),
@@ -313,6 +360,9 @@ class ExpiryTrackerManager:
             payload = {
                 **old.to_dict(),
                 "expiry_date": new_expiry_date.isoformat(),
+                "actionable_from": new_actionable_from,
+                "last_completed_at": now,
+                "schedule_revision": old.schedule_revision + 1,
                 "acknowledged": False,
                 "acknowledged_stage": None,
                 "acknowledged_at": None,
@@ -324,21 +374,35 @@ class ExpiryTrackerManager:
         await self._changed("renew", item)
         return item
 
-    async def async_close(self, item_id: str, reason: str | None = None) -> ExpiryItem:
+    async def async_close(
+        self,
+        item_id: str,
+        reason: str | None = None,
+        *,
+        expected_revision: int | None = None,
+        completion: bool = False,
+    ) -> ExpiryItem:
         async with self._lock:
-            old = self.get_item(item_id)
+            old = self._checked(item_id, expected_revision)
             if old.closed:
                 return old
             now = utc_now_iso()
             clean_reason = " ".join(reason.split()) if reason else None
             if clean_reason and len(clean_reason) > 4000:
                 raise ValueError("close reason is too long")
-            event = {"type": "closed", "at": now, "reason": clean_reason}
+            event = {
+                "type": "closed",
+                "at": now,
+                "reason": clean_reason,
+                "completion": "cancel" if completion else None,
+            }
             item = await self._replace_workflow(
                 old,
                 {
                     **old.to_dict(),
                     "closed": True,
+                    "last_completed_at": now if completion else old.last_completed_at,
+                    "schedule_revision": old.schedule_revision + 1,
                     "closed_at": now,
                     "closed_reason": clean_reason,
                     "acknowledged": False,
@@ -352,9 +416,11 @@ class ExpiryTrackerManager:
         await self._changed("close", item)
         return item
 
-    async def async_reopen(self, item_id: str) -> ExpiryItem:
+    async def async_reopen(
+        self, item_id: str, *, expected_revision: int | None = None
+    ) -> ExpiryItem:
         async with self._lock:
-            old = self.get_item(item_id)
+            old = self._checked(item_id, expected_revision)
             if not old.closed:
                 return old
             now = utc_now_iso()
@@ -364,6 +430,7 @@ class ExpiryTrackerManager:
                 {
                     **old.to_dict(),
                     "closed": False,
+                    "schedule_revision": old.schedule_revision + 1,
                     "closed_at": None,
                     "closed_reason": None,
                     "last_notifications": {},
@@ -375,16 +442,25 @@ class ExpiryTrackerManager:
         return item
 
     async def async_record_notification(self, item_id: str, event_key: str, timestamp: str) -> None:
+        item = self.get_item(item_id)
+        await self.async_record_notifications([(item, event_key, timestamp)])
+
+    async def async_record_notifications(self, receipts: list[tuple[ExpiryItem, str, str]]) -> None:
+        """Checkpoint only deliveries that still belong to the same schedule."""
         async with self._lock:
-            old = self.get_item(item_id)
-            await self._replace_workflow(
-                old,
-                {
-                    **old.to_dict(),
-                    "last_notifications": {**(old.last_notifications or {}), event_key: timestamp},
-                    "updated_at": old.updated_at,
-                },
-            )
+            if not self.active:
+                return
+            updated: dict[str, ExpiryItem] = {}
+            for sent, event_key, timestamp in receipts:
+                current = updated.get(sent.id) or self._items.get(sent.id)
+                if current is None or current.schedule_revision != sent.schedule_revision:
+                    continue
+                updated[sent.id] = replace(
+                    current,
+                    last_notifications={**(current.last_notifications or {}), event_key: timestamp},
+                )
+            if updated:
+                await self._commit({**self._items, **updated})
 
     def diagnostics_counts(self) -> dict[str, Any]:
         items = self.list_items()

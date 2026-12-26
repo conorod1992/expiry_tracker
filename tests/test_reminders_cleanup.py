@@ -152,7 +152,9 @@ async def test_reload_detaches_backend_without_deleting_remote_reminders(monkeyp
         lambda hass: calls.append("services"),
     )
     hass = SimpleNamespace(config_entries=ConfigEntries(), data={})
-    entry = SimpleNamespace(disabled_by=None)
+    entry = SimpleNamespace(
+        disabled_by=None, runtime_data=ExpiryTrackerManager(MemoryStorage(), lambda: None)
+    )
 
     assert await expiry_tracker.async_unload_entry(hass, entry)
     assert calls == ["platforms", "cleanup:False", "panel", "services"]
@@ -173,7 +175,9 @@ async def test_disabled_entry_unload_removes_remote_reminders(monkeypatch):
     monkeypatch.setattr(expiry_tracker.frontend, "async_remove_panel", lambda *args, **kwargs: None)
     monkeypatch.setattr(expiry_tracker, "async_unregister_services", lambda hass: None)
     hass = SimpleNamespace(config_entries=ConfigEntries(), data={})
-    entry = SimpleNamespace(disabled_by="user")
+    entry = SimpleNamespace(
+        disabled_by="user", runtime_data=ExpiryTrackerManager(MemoryStorage(), lambda: None)
+    )
 
     assert await expiry_tracker.async_unload_entry(hass, entry)
     assert calls == ["cleanup:True"]

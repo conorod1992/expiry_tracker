@@ -2,10 +2,10 @@ from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pytest
-import voluptuous as vol
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.expiry_tracker.calculations import calculate_state
+from custom_components.expiry_tracker.compat import vol
 from custom_components.expiry_tracker.const import (
     CONF_DEFAULT_URGENT_DAYS,
     CONF_DEFAULT_WARNING_THRESHOLDS,

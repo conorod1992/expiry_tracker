@@ -1,7 +1,8 @@
 """Shared service and WebSocket field schemas."""
 
-import voluptuous as vol
 from homeassistant.helpers import config_validation as cv
+
+from .compat import vol
 
 _ACTION_TYPES = [
     "renew",
@@ -23,6 +24,7 @@ CREATE_FIELDS = {
     vol.Optional("enabled", default=True): cv.boolean,
     vol.Optional("important", default=False): cv.boolean,
     vol.Optional("expose_entity", default=False): cv.boolean,
+    vol.Optional("assist_shared", default=False): cv.boolean,
     vol.Optional("requires_action", default=True): cv.boolean,
     vol.Optional("action_type", default="renew"): vol.In(_ACTION_TYPES),
     vol.Optional("custom_action_label"): vol.Any(None, cv.string),

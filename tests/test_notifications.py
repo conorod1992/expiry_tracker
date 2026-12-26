@@ -1,7 +1,10 @@
 """Regression tests for native notification delivery."""
 
+import asyncio
 from datetime import date
 from types import SimpleNamespace
+
+import pytest
 
 from custom_components.expiry_tracker.manager import ExpiryTrackerManager
 from custom_components.expiry_tracker.notifications import async_process_notifications
@@ -223,3 +226,76 @@ async def test_repeat_respects_current_stage_notification_toggle(monkeypatch):
     await async_process_notifications(hass)
 
     assert hass.services.calls == []
+
+
+@pytest.fixture
+async def due(monkeypatch):
+    today = date(2026, 8, 24)
+    storage = MemoryStorage()
+    manager = ExpiryTrackerManager(storage, lambda: None, lambda _: today)
+    await manager.async_load()
+    hass = hass_for(manager)
+    monkeypatch.setattr("custom_components.expiry_tracker.notifications.local_today", lambda: today)
+    monkeypatch.setattr(
+        "custom_components.expiry_tracker.notifications.get_manager", lambda _: manager
+    )
+    return hass, manager, storage
+
+
+async def test_dismiss_before_first_poll_and_reset(due):
+    hass, manager, _ = due
+    item = await manager.async_create_item(item_data(expiry_date="2026-08-27"))
+    await manager.async_acknowledge(item.id)
+    await async_process_notifications(hass)
+    assert not hass.services.calls
+    await manager.async_acknowledge(item.id, False)
+    await async_process_notifications(hass)
+    assert len(hass.services.calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["renew", "delete", "edit", "stop"])
+async def test_recheck_during_slow_send_and_prevent_overlapping_sweeps(due, operation):
+    hass, manager, storage = due
+    item = await manager.async_create_item(item_data(expiry_date="2026-08-27"))
+    entered, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def blocked(*args, **kwargs):
+        calls.append(args)
+        entered.set()
+        await finish.wait()
+
+    hass.services.async_call = blocked
+    task = asyncio.create_task(async_process_notifications(hass))
+    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(async_process_notifications(hass), 2)
+    assert len(calls) == 1
+    if operation == "renew":
+        await manager.async_renew(item.id, date(2026, 8, 28))
+    elif operation == "delete":
+        await manager.async_delete_item(item.id)
+    elif operation == "edit":
+        await manager.async_update_item(item.id, {"expiry_date": "2026-08-29"})
+    else:
+        await manager.async_stop()
+    saves = storage.save_count
+    finish.set()
+    await task
+    assert storage.save_count == saves
+    if operation in {"renew", "edit"}:
+        assert not manager.get_item(item.id).last_notifications
+        await async_process_notifications(hass)
+        assert len(calls) == 2
+        assert "urgent" in manager.get_item(item.id).last_notifications
+
+
+async def test_checkpoint_batch_count_and_retry(due):
+    hass, manager, storage = due
+    for i in range(100):
+        await manager.async_create_item(item_data(name=f"Item {i}", expiry_date="2026-08-27"))
+    saves = storage.save_count
+    await async_process_notifications(hass)
+    assert storage.save_count - saves == 4
+    await async_process_notifications(hass)
+    assert len(hass.services.calls) == 100
+    assert storage.save_count - saves == 4

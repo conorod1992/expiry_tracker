@@ -32,8 +32,16 @@ async def async_recover_reminders(hass: HomeAssistant, entry: Any) -> bool:
             return True
         return await async_cleanup_reminders(hass)
 
-    if hass.data.get(_ACTIVE_DATA_KEY):
-        return True
+    if (
+        hass.data.get(_ACTIVE_DATA_KEY)
+        and isinstance(backend, ReminderBackend)
+        and not backend.needs_recovery
+    ):
+        if await backend.async_healthy():
+            return True
+        hass.data[_ACTIVE_DATA_KEY] = False
+        backend.manager.set_change_listener(None)
+        return False
 
     if not isinstance(backend, ReminderBackend):
         unsubscribe = await async_setup_reminders(hass, entry, get_manager(hass))
@@ -42,6 +50,8 @@ async def async_recover_reminders(hass: HomeAssistant, entry: Any) -> bool:
         return bool(hass.data.get(_ACTIVE_DATA_KEY))
 
     if not await backend.async_reconcile_all():
+        hass.data[_ACTIVE_DATA_KEY] = False
+        backend.manager.set_change_listener(None)
         return False
     backend.manager.set_change_listener(backend.async_changed)
     hass.data[_ACTIVE_DATA_KEY] = True
@@ -51,7 +61,12 @@ async def async_recover_reminders(hass: HomeAssistant, entry: Any) -> bool:
 def async_setup_reminder_recovery(hass: HomeAssistant, entry: Any) -> CALLBACK_TYPE:
     """Periodically restore or clean up Reminders according to configuration."""
 
+    manager = entry.runtime_data
+
     async def scheduled(_now: datetime) -> None:
-        await async_recover_reminders(hass, entry)
+        # Never hand over an item while its native send is in flight.
+        async with manager.delivery_lock:
+            if manager.active:
+                await async_recover_reminders(hass, entry)
 
     return async_track_time_interval(hass, scheduled, _RECOVERY_INTERVAL)

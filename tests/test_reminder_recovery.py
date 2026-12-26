@@ -57,8 +57,14 @@ async def test_failed_recovery_keeps_native_fallback_and_can_retry():
 
 
 async def test_active_backend_is_not_reconciled_repeatedly():
+    from unittest.mock import AsyncMock
+
+    from custom_components.expiry_tracker.reminders import local_today
+
     hass, entry, backend, _manager = await _backend()
     hass.data["expiry_tracker_reminders_active"] = True
+    backend.reconciled_on = local_today()
+    backend.async_healthy = AsyncMock(return_value=True)
     calls = 0
 
     async def reconcile_all():
@@ -70,6 +76,10 @@ async def test_active_backend_is_not_reconciled_repeatedly():
 
     assert await async_recover_reminders(hass, entry)
     assert calls == 0
+    backend.async_healthy.assert_awaited_once()
+    backend.async_healthy.return_value = False
+    assert not await async_recover_reminders(hass, entry)
+    assert not hass.data["expiry_tracker_reminders_active"]
 
 
 async def test_missing_backend_retries_normal_setup(monkeypatch):

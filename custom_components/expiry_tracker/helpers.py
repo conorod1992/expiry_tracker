@@ -1,5 +1,6 @@
 """Home Assistant adapter helpers."""
 
+import re
 from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Any
@@ -19,6 +20,11 @@ from .const import (
 )
 from .manager import ExpiryTrackerManager
 from .models import ExpiryItem
+
+
+def valid_notify_service(value: str) -> bool:
+    """Limit the configurable action to the notify domain."""
+    return bool(re.fullmatch(r"notify\.[a-z0-9_]+", value))
 
 
 def get_entry(hass: HomeAssistant) -> ConfigEntry[ExpiryTrackerManager]:
@@ -63,5 +69,20 @@ def parse_date(value: str, field: str) -> date:
         raise HomeAssistantError(f"{field} must be an ISO date (YYYY-MM-DD)") from err
 
 
-def decorate(item: ExpiryItem, today: date | None = None) -> dict[str, Any]:
-    return {**item.to_dict(), **calculate_state(item, today or local_today()).to_dict()}
+def decorate(
+    item: ExpiryItem, today: date | None = None, *, private: bool = True
+) -> dict[str, Any]:
+    """Full record for administration. Shared human views exclude free text and logs."""
+    row = {**item.to_dict(), **calculate_state(item, today or local_today()).to_dict()}
+    if not private:
+        for key in (
+            "notes",
+            "aliases",
+            "history",
+            "last_notifications",
+            "closed_reason",
+            "acknowledged_at",
+            "last_completed_at",
+        ):
+            row.pop(key, None)
+    return row

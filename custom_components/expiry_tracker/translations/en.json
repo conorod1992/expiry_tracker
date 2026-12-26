@@ -1,22 +1,61 @@
 {
   "title": "Expiry Tracker",
   "config": {
-    "step": {"user": {"title": "Set up Expiry Tracker", "description": "Create one local expiry collection. Items are managed from the Expiry Tracker sidebar."}},
-    "abort": {"single_instance_allowed": "Only one Expiry Tracker collection can be configured."}
+    "step": {
+      "user": {
+        "title": "Set up Expiry Tracker",
+        "description": "Create one local expiry collection. Items are managed from the Expiry Tracker sidebar."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Only one Expiry Tracker collection can be configured."
+    }
   },
   "options": {
-    "step": {"init": {"title": "Expiry Tracker options", "data": {
-      "show_panel": "Show sidebar panel", "default_warning_thresholds": "Default warning thresholds (days)",
-      "default_urgent_days": "Default urgent threshold (days)", "notification_service": "Notification service (for example notify.mobile_app_phone)",
-      "notification_target": "Optional notification target",
-      "use_reminders": "Use Reminders for notifications"
-    }}}
+    "step": {
+      "init": {
+        "title": "Expiry Tracker options",
+        "data": {
+          "show_panel": "Show sidebar panel",
+          "default_warning_thresholds": "Default warning thresholds (days)",
+          "default_urgent_days": "Default urgent threshold (days)",
+          "notification_service": "Notification service (for example notify.mobile_app_phone)",
+          "notification_target": "Optional notification target",
+          "use_reminders": "Use Reminders for notifications",
+          "assist_read": "Allow Assist to read shared items",
+          "assist_write": "Allow administrators to add, edit and remove shared items with LLM tools"
+        },
+        "data_description": {
+          "default_warning_thresholds": "Separate day offsets with commas. Leave blank for no advance warnings. Zero means the expiry day.",
+          "notification_service": "Leave blank to turn off built-in delivery. This is also the fallback when Reminders is unavailable.",
+          "assist_read": "Share individual items in their editor. Notes and history stay out of tool results. A hosted agent can receive shared information.",
+          "assist_write": "Off by default. Write tools request confirmation in a separate turn. Only enable them for a trusted conversation agent."
+        }
+      }
+    },
+    "error": {
+      "invalid_thresholds": "Enter comma-separated whole days from 0 to 36500, or leave blank for no warnings.",
+      "invalid_notify": "Enter a notify action such as notify.mobile_app_phone.",
+      "enable_reads": "Enable Assist access before allowing changes."
+    }
   },
   "entity": {
     "sensor": {
-      "next_expiry": {"name": "Next expiry"}, "next_actionable_expiry": {"name": "Next actionable expiry"},
-      "expiry_tracker_actionable": {"name": "Actionable"}, "expiry_tracker_urgent": {"name": "Urgent"},
-      "expiry_tracker_expired": {"name": "Expired"}
+      "next_expiry": {
+        "name": "Next expiry"
+      },
+      "next_actionable_expiry": {
+        "name": "Next actionable expiry"
+      },
+      "expiry_tracker_actionable": {
+        "name": "Actionable"
+      },
+      "expiry_tracker_urgent": {
+        "name": "Urgent"
+      },
+      "expiry_tracker_expired": {
+        "name": "Expired"
+      }
     }
   }
 }

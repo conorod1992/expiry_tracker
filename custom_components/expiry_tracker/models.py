@@ -30,6 +30,10 @@ class ItemNotFoundError(KeyError):
     """Raised when a stable item ID is unknown."""
 
 
+class RevisionConflict(ItemValidationError):
+    """The client edited a snapshot which is no longer current."""
+
+
 class DuplicateItemIdError(ItemValidationError):
     """Raised for duplicate IDs."""
 
@@ -45,7 +49,7 @@ def _text(value: Any, field: str, *, required: bool = False) -> str | None:
         return None
     if not isinstance(value, str):
         raise ItemValidationError(f"{field} must be a string")
-    result = " ".join(value.split())
+    result = value.strip() if field == "notes" else " ".join(value.split())
     if required and not result:
         raise ItemValidationError(f"{field} must not be empty")
     if len(result) > (120 if field in {"name", "category"} else 4000):
@@ -107,6 +111,7 @@ class ExpiryItem:
     enabled: bool = True
     important: bool = False
     expose_entity: bool = False
+    assist_shared: bool = False
     requires_action: bool = True
     action_type: str = "renew"
     custom_action_label: str | None = None
@@ -133,11 +138,17 @@ class ExpiryItem:
     history: tuple[dict[str, Any], ...] = ()
     created_at: str = ""
     updated_at: str = ""
+    revision: int = 1
+    schedule_revision: int = 1
+    last_completed_at: str | None = None
 
     @classmethod
     def create(cls, data: Mapping[str, Any]) -> ExpiryItem:
         now = utc_now_iso()
-        return cls.from_dict({"id": str(uuid4()), "created_at": now, "updated_at": now, **data})
+        item = cls.from_dict({"id": str(uuid4()), "created_at": now, "updated_at": now, **data})
+        if item.expiry_date == date.max:
+            raise ItemValidationError("Expiry must be before 9999-12-31 to fit an all-day event")
+        return item
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExpiryItem:
@@ -168,7 +179,11 @@ class ExpiryItem:
         unit = data.get("actionable_offset_unit", "days")
         if unit not in {"days", "months"}:
             raise ItemValidationError("actionable_offset_unit must be days or months")
-        actionable_from = _date(data.get("actionable_from"), "actionable_from", optional=True)
+        actionable_from = (
+            _date(data.get("actionable_from"), "actionable_from", optional=True)
+            if mode == "date"
+            else None
+        )
         if mode == "date" and actionable_from is None:
             raise ItemValidationError("actionable_from is required for specific date mode")
         if actionable_from is not None and actionable_from > expiry:
@@ -184,6 +199,7 @@ class ExpiryItem:
             ("enabled", True),
             ("important", False),
             ("expose_entity", False),
+            ("assist_shared", False),
             ("requires_action", True),
             ("notify_actionable", True),
             ("notify_urgent", True),
@@ -253,6 +269,13 @@ class ExpiryItem:
             history=_history(data.get("history")),
             created_at=created,
             updated_at=updated,
+            revision=_positive_int(
+                data.get("revision", 1), "revision", minimum=1, maximum=2**53 - 1
+            ),
+            schedule_revision=_positive_int(
+                data.get("schedule_revision", 1), "schedule_revision", minimum=1, maximum=2**53 - 1
+            ),
+            last_completed_at=_text(data.get("last_completed_at"), "last_completed_at"),
             **bools,
         )
 
@@ -271,6 +294,10 @@ class ExpiryItem:
         forbidden = {
             "id",
             "created_at",
+            "updated_at",
+            "revision",
+            "schedule_revision",
+            "last_completed_at",
             "history",
             "last_notifications",
             "acknowledged",
@@ -284,4 +311,14 @@ class ExpiryItem:
             raise ItemValidationError(
                 f"fields cannot be updated directly: {', '.join(sorted(forbidden))}"
             )
-        return self.from_dict({**self.to_dict(), **changes, "updated_at": utc_now_iso()})
+        updated = self.from_dict(
+            {
+                **self.to_dict(),
+                **changes,
+                "revision": self.revision + 1,
+                "updated_at": utc_now_iso(),
+            }
+        )
+        if updated.expiry_date == date.max and self.expiry_date != date.max:
+            raise ItemValidationError("Expiry must be before 9999-12-31 to fit an all-day event")
+        return updated

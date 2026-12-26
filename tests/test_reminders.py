@@ -149,7 +149,12 @@ async def backend(monkeypatch):
 async def test_milestones_have_stable_source_identity_and_do_not_replay_past_warnings(backend):
     adapter, manager = backend
     item = await manager.async_create_item(
-        item_data(expiry_date="2026-09-10", warning_thresholds=[90, 7], actionable_offset_value=5)
+        item_data(
+            expiry_date="2026-09-10",
+            warning_thresholds=[90, 7],
+            actionable_offset_value=5,
+            urgent_days_before=3,
+        )
     )
     milestones = adapter._milestones(item)
     assert "warning_90" not in milestones
@@ -365,3 +370,128 @@ async def test_reconciliation_does_not_create_duplicates_after_restart(backend):
     await adapter.async_reconcile(item)
     await adapter.async_reconcile(item)
     assert created == len(adapter._milestones(item))
+
+
+async def test_full_snapshot_before_pruning_and_retry(backend):
+    adapter, _ = backend
+    rows = [
+        {
+            "id": str(i),
+            "source": "expiry_tracker",
+            "user_id": "owner-user",
+            "source_id": f"orphan-{i}",
+        }
+        for i in range(501)
+    ]
+    rows.extend(
+        [
+            {**rows[0], "id": "other", "source": "other"},
+            {**rows[0], "id": "otheruser", "user_id": "other"},
+        ]
+    )
+    pages = []
+    first = True
+
+    async def call(service, data, *, response=False):
+        nonlocal first
+        if service == "list":
+            offset = data["offset"]
+            pages.append(offset)
+            return {
+                "total": len(rows),
+                "offset": offset,
+                "reminders": rows[offset : offset + data["limit"]],
+            }
+        assert service == "delete" and pages[:2] == [0, 500]
+        if first:
+            first = False
+            raise RuntimeError("interrupted")
+        rows.remove(next(r for r in rows if r["id"] == data["reminder_id"]))
+
+    adapter._call = call
+    assert await adapter.async_reconcile_all()
+    assert adapter.cleanup_pending
+    assert len(rows) == 3
+    assert await adapter.async_reconcile_all()
+    assert not adapter.needs_recovery
+    assert [r["id"] for r in rows] == ["other", "otheruser"]
+
+
+async def test_incomplete_remote_listing_never_prunes(backend):
+    adapter, _ = backend
+    calls = []
+
+    async def call(service, data, *, response=False):
+        calls.append(service)
+        return {
+            "total": 2,
+            "reminders": [{"id": "1", "source_id": "gone", "source": "expiry_tracker"}]
+            if len(calls) == 1
+            else [],
+        }
+
+    adapter._call = call
+    assert not await adapter.async_reconcile_all()
+    assert calls == ["list", "list"]
+
+
+async def test_isolate_failed_record_clear_partial_and_retry(backend):
+    adapter, manager = backend
+    bad, good = [await manager.async_create_item(item_data(name=name)) for name in ("Bad", "Good")]
+    rows = []
+    fail = True
+
+    async def call(service, data, *, response=False):
+        if service == "list":
+            return {"reminders": rows.copy()}
+        if service == "create":
+            assert data.get("escalation", {}) is not None
+            if fail and data["source_id"] == bad.id and data["source_event"] == "expiry":
+                raise ValueError("Rejected")
+            rows.append({"id": data["source_id"] + data["source_event"], **data})
+        elif service == "delete":
+            rows.remove(next(r for r in rows if r["id"] == data["reminder_id"]))
+        else:
+            pytest.fail(service)
+
+    adapter._call = call
+    assert await adapter.async_reconcile_all()
+    assert adapter.failed_ids == adapter.fallback_ids == {bad.id}
+    assert {row["source_id"] for row in rows} == {good.id}
+    assert len(rows) == len({row["due"] for row in rows}) == 6
+    fail = False
+    assert await adapter.async_reconcile_all()
+    assert not adapter.needs_recovery and not adapter.fallback_ids
+    assert len(rows) == 12
+
+
+async def test_late_events_cannot_dismiss_new_cycle_or_another_user(backend):
+    adapter, manager = backend
+    adapter.hass.data["expiry_tracker_reminders_active"] = True
+    item = await manager.async_create_item(item_data(actionable_mode="immediate"))
+    old = {
+        "id": "old-reminder",
+        "current_occurrence_id": "old-occurrence",
+        **adapter._milestones(item)["actionable"],
+    }
+    await manager.async_renew(item.id, date(2028, 8, 19))
+
+    async def call(*args, **kwargs):
+        return {"reminders": [old]}
+
+    adapter._call = call
+    event = {
+        "source": "expiry_tracker",
+        "source_id": item.id,
+        "source_event": "actionable",
+        "action": "dismissed",
+        "reminder_id": "old-reminder",
+        "occurrence_id": "old-occurrence",
+    }
+    await adapter.async_lifecycle(SimpleNamespace(data=event))
+    for override in (
+        {"user_id": "other", "reminder_id": None},
+        {"source_event": "urgent", "reminder_id": None},
+    ):
+        await adapter.async_lifecycle(SimpleNamespace(data={**event, **override}))
+    assert not manager.get_item(item.id).acknowledged
