@@ -346,3 +346,36 @@ async def test_missing_notify_entity_does_not_consume_a_delivery(hass, hass_ws_c
     await async_process_notifications(hass)
     assert len(delivered) == 1 and "expires today" in delivered[0]
     assert set(manager.get_item(key).last_notifications) == {"expiry"}
+
+
+async def test_delivery_health_change_refreshes_an_open_panel(hass, hass_ws_client, monkeypatch):
+    from custom_components.expiry_tracker import reminder_recovery
+    from custom_components.expiry_tracker.helpers import get_entry
+
+    client = await setup(
+        hass,
+        hass_ws_client,
+        options={
+            CONF_NOTIFICATION_SERVICE: "notify.send_message",
+            CONF_NOTIFICATION_TARGET: "notify.destination",
+        },
+    )
+    hass.services.async_register("notify", "send_message", lambda _: None)
+    entry = get_entry(hass)
+    monkeypatch.setattr(
+        reminder_recovery, "async_track_time_interval", lambda _, tick, interval: tick
+    )
+    tick = reminder_recovery.async_setup_reminder_recovery(hass, entry)
+    assert (await _call(client, "subscribe"))["success"]
+    assert (await _call(client, "settings"))["result"]["capabilities"][
+        "native_status"
+    ] == "target_unavailable"
+
+    for state, expected in (("unknown", "ready"), ("unavailable", "target_unavailable")):
+        hass.states.async_set("notify.destination", state)
+        await tick(None)
+        await tick(None)  # No duplicate signal while status stays the same.
+        await hass.async_block_till_done()
+        await client.send_json_auto_id({"type": "expiry_tracker/settings"})
+        assert (await client.receive_json()).get("event") == {"type": "changed"}
+        assert (await client.receive_json())["result"]["capabilities"]["native_status"] == expected

@@ -33,9 +33,9 @@ from .const import (
 from .helpers import creation_payload, decorate, get_entry, get_manager, local_today
 from .llm import authorized
 from .models import ItemNotFoundError, RevisionConflict
-from .notifications import async_test_notification, native_status
+from .notifications import async_test_notification, delivery_status
 from .panel_data import categories, page
-from .reminders import ReminderBackend, reminders_available
+from .reminders import reminders_available
 from .schema import CREATE_FIELDS, UPDATE_FIELDS
 
 _IDENTITY: dict[Any, Any] = {
@@ -350,11 +350,6 @@ def websocket_settings(
 ) -> None:
     entry = get_entry(hass)
     manager = entry.runtime_data
-    backend = hass.data.get("expiry_tracker_reminders_backend")
-    available = reminders_available(hass)
-    active = bool(available and hass.data.get("expiry_tracker_reminders_active"))
-    failed = len(backend.failed_ids) if isinstance(backend, ReminderBackend) else 0
-    cleanup = bool(isinstance(backend, ReminderBackend) and backend.cleanup_pending)
     read = entry.options.get(CONF_ASSIST_READ, DEFAULT_ASSIST_READ)
     connection.send_result(
         msg["id"],
@@ -371,12 +366,7 @@ def websocket_settings(
                     and read
                     and entry.options.get(CONF_ASSIST_WRITE, DEFAULT_ASSIST_WRITE)
                 ),
-                "reminders_available": available,
-                "reminders_active": active,
-                "reminders_failed": failed,
-                "cleanup_pending": cleanup,
-                "delivery_backend": "reminders" if active else "native",
-                "native_status": native_status(hass),
+                **delivery_status(hass),
                 "storage_error": manager.storage_error,
             },
         },

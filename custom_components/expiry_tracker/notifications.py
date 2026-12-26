@@ -16,7 +16,7 @@ from .const import CONF_NOTIFICATION_SERVICE, CONF_NOTIFICATION_TARGET
 from .helpers import get_entry, get_manager, local_today, valid_notify_service
 from .manager import ExpiryTrackerManager
 from .models import ExpiryItem, ItemNotFoundError
-from .reminders import uses_reminders
+from .reminders import ReminderBackend, reminders_available, uses_reminders
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,6 +84,21 @@ def native_status(hass: HomeAssistant) -> str:
         if not _target_available(hass, target):
             return "target_unavailable"
     return "failed" if entry.runtime_data.delivery_error else "ready"
+
+
+def delivery_status(hass: HomeAssistant) -> dict[str, bool | str | int]:
+    """Non-sensitive delivery capabilities used for status and change detection."""
+    backend = hass.data.get("expiry_tracker_reminders_backend")
+    available = reminders_available(hass)
+    active = bool(available and hass.data.get("expiry_tracker_reminders_active"))
+    return {
+        "reminders_available": available,
+        "reminders_active": active,
+        "reminders_failed": len(backend.failed_ids) if isinstance(backend, ReminderBackend) else 0,
+        "cleanup_pending": isinstance(backend, ReminderBackend) and backend.cleanup_pending,
+        "delivery_backend": "reminders" if active else "native",
+        "native_status": native_status(hass),
+    }
 
 
 async def _send(hass: HomeAssistant, service: str, target: str, title: str, message: str) -> None:

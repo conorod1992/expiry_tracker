@@ -6,10 +6,12 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import CONF_USE_REMINDERS
+from .const import CONF_USE_REMINDERS, SIGNAL_UPDATED
 from .helpers import get_manager
+from .notifications import delivery_status
 from .reminders import (
     CLEANUP_ON_READY,
     ReminderBackend,
@@ -42,7 +44,10 @@ async def async_recover_reminders(hass: HomeAssistant, entry: Any) -> bool:
         and isinstance(backend, ReminderBackend)
         and not backend.needs_recovery
     ):
-        if await backend.async_healthy():
+        healthy = await backend.async_healthy()
+        if not backend.current:
+            return False
+        if healthy:
             return True
         hass.data[_ACTIVE_DATA_KEY] = False
         backend.manager.set_change_listener(None)
@@ -54,24 +59,24 @@ async def async_recover_reminders(hass: HomeAssistant, entry: Any) -> bool:
             entry.async_on_unload(unsubscribe)
         return bool(hass.data.get(_ACTIVE_DATA_KEY))
 
-    if not await backend.async_reconcile_all():
-        hass.data[_ACTIVE_DATA_KEY] = False
-        backend.manager.set_change_listener(None)
-        return False
-    backend.manager.set_change_listener(backend.async_changed)
-    hass.data[_ACTIVE_DATA_KEY] = True
-    return True
+    return await backend.async_activate()
 
 
 def async_setup_reminder_recovery(hass: HomeAssistant, entry: Any) -> CALLBACK_TYPE:
     """Periodically restore or clean up Reminders according to configuration."""
 
     manager = entry.runtime_data
+    previous = delivery_status(hass)
 
     async def scheduled(_now: datetime) -> None:
+        nonlocal previous
         # Never hand over an item while its native send is in flight.
         async with manager.delivery_lock:
-            if manager.active:
-                await async_recover_reminders(hass, entry)
+            if not manager.active:
+                return
+            await async_recover_reminders(hass, entry)
+            if manager.active and (current := delivery_status(hass)) != previous:
+                previous = current
+                async_dispatcher_send(hass, SIGNAL_UPDATED)
 
     return async_track_time_interval(hass, scheduled, _RECOVERY_INTERVAL)

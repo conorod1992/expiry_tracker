@@ -106,6 +106,7 @@ class ReminderBackend:
         self.manager = manager
         self.owner_user_id = owner_user_id
         self._lock = asyncio.Lock()
+        self._detached = False
         self.failed_ids: set[str] = set()
         self.fallback_ids: set[str] = set()
         self.cleanup_pending = False
@@ -434,11 +435,44 @@ class ReminderBackend:
             self.pending_delete_ids = failed
             return not failed
 
+    @property
+    def current(self) -> bool:
+        """A previous entry's pending work must never change its replacement."""
+        return (
+            self.manager.active
+            and not self._detached
+            and self.hass.data.get(_BACKEND_DATA_KEY) is self
+        )
+
+    async def async_activate(self) -> bool:
+        """Queue edits behind the snapshot, including during initial setup and recovery."""
+        if not self.current:
+            return False
+        # The listener and the full comparison share _lock. An edit committed after
+        # the snapshot will re-read the item once the comparison has finished.
+        self.manager.set_change_listener(self.async_changed)
+        ready = False
+        try:
+            ready = await self.async_reconcile_all() and self.current
+            return ready
+        finally:
+            if self.current:
+                self.hass.data[_ACTIVE_DATA_KEY] = ready
+                if not ready:
+                    self.manager.set_change_listener(None)
+
+    async def async_detach(self) -> None:
+        """Drain in-flight writes before the next entry takes over."""
+        self._detached = True
+        self.manager.set_change_listener(None)
+        async with self._lock:
+            pass
+
     async def async_changed(self, action: str, item: ExpiryItem | None) -> None:
         if item is None:
             return
         async with self._lock:
-            if not self.manager.active:
+            if not self.current or not self.hass.data.get(_ACTIVE_DATA_KEY):
                 return
             if action == "delete":
                 if not await self.async_removed(item):
@@ -618,13 +652,14 @@ async def async_cleanup_reminders(hass: HomeAssistant, *, remove_remote: bool = 
     backend = hass.data.get(_BACKEND_DATA_KEY)
     if not isinstance(backend, ReminderBackend):
         return True
-    backend.manager.set_change_listener(None)
-    if not remove_remote:
+    await backend.async_detach()
+    if not remove_remote or hass.data.get(_BACKEND_DATA_KEY) is not backend:
         return True
     if not await backend.async_remove_all():
         backend.cleanup_pending = True
         return False
-    hass.data.pop(_BACKEND_DATA_KEY, None)
+    if hass.data.get(_BACKEND_DATA_KEY) is backend:
+        hass.data.pop(_BACKEND_DATA_KEY, None)
     return True
 
 
@@ -640,6 +675,8 @@ async def async_setup_reminders(
             await async_cleanup_reminders(hass)
             return None
         owner_user_id = await _owner_user_id(hass) if reminders_available(hass) else None
+        if not manager.active:
+            return None
         if owner_user_id is None:
             # At startup the companion may register later than Expiry Tracker.
             hass.data[CLEANUP_ON_READY] = True
@@ -647,7 +684,8 @@ async def async_setup_reminders(
         cleanup_backend = ReminderBackend(hass, manager, owner_user_id)
         hass.data[_BACKEND_DATA_KEY] = cleanup_backend
         if await cleanup_backend.async_remove_all():
-            hass.data.pop(_BACKEND_DATA_KEY, None)
+            if hass.data.get(_BACKEND_DATA_KEY) is cleanup_backend:
+                hass.data.pop(_BACKEND_DATA_KEY, None)
         else:
             cleanup_backend.cleanup_pending = True
         return None
@@ -655,12 +693,16 @@ async def async_setup_reminders(
     if not reminders_available(hass):
         return None
     owner_user_id = await _owner_user_id(hass)
-    if owner_user_id is None:
+    if (
+        owner_user_id is None
+        or not manager.active
+        or not entry.options.get(CONF_USE_REMINDERS, False)
+    ):
         return None
     backend = ReminderBackend(hass, manager, owner_user_id)
-    if not await backend.async_reconcile_all():
-        return None
-    manager.set_change_listener(backend.async_changed)
     hass.data[_BACKEND_DATA_KEY] = backend
-    hass.data[_ACTIVE_DATA_KEY] = True
+    if not await backend.async_activate():
+        if backend.current:
+            hass.data.pop(_BACKEND_DATA_KEY, None)
+        return None
     return hass.bus.async_listen(REMINDERS_LIFECYCLE_EVENT, backend.async_lifecycle)

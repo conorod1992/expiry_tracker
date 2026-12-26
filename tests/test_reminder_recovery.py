@@ -136,3 +136,24 @@ async def test_disabled_backend_retries_cleanup_without_reactivating():
     assert await async_recover_reminders(hass, entry)
     assert hass.data["expiry_tracker_reminders_active"] is False
     assert "expiry_tracker_reminders_backend" not in hass.data
+
+
+async def test_late_health_failure_does_not_disable_replacement_backend():
+    from custom_components.expiry_tracker.reminders import local_today
+
+    hass, entry, backend, manager = await _backend()
+    hass.data["expiry_tracker_reminders_active"] = True
+    backend.reconciled_on = local_today()
+    replacement = ReminderBackend(
+        hass, ExpiryTrackerManager(MemoryStorage(), lambda: None), "owner-user"
+    )
+
+    async def obsolete_health_check():
+        await manager.async_stop()
+        hass.data["expiry_tracker_reminders_backend"] = replacement
+        return False
+
+    backend.async_healthy = obsolete_health_check
+    assert not await async_recover_reminders(hass, entry)
+    assert hass.data["expiry_tracker_reminders_backend"] is replacement
+    assert hass.data["expiry_tracker_reminders_active"]

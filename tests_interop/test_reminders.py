@@ -1,5 +1,6 @@
 """Run with the pinned Reminders checkout on PYTHONPATH. No real destinations."""
 
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -207,3 +208,40 @@ async def test_real_external_action(hass, bridge, hass_owner_user, kind):
     finally:
         stop()
         hass.services.async_remove("persistent_notification", "create")
+
+
+async def test_changes_during_recovery_reach_companion(hass, bridge, monkeypatch):
+    """Edit the collection after the full snapshot but before reconnection finishes."""
+    previous = await bridge.local.async_create_item(item(warning_thresholds=[]))
+    remote = hass.data.pop("reminders")
+    try:
+        assert not await async_recover_reminders(hass, bridge.entry)
+    finally:
+        hass.data["reminders"] = remote
+
+    started, resume = asyncio.Event(), asyncio.Event()
+    real_sync = bridge.backend._sync
+
+    async def delayed(record, existing):
+        if record.id == previous.id:
+            started.set()
+            await resume.wait()
+        await real_sync(record, existing)
+
+    monkeypatch.setattr(bridge.backend, "_sync", delayed)
+    reconnect = asyncio.create_task(async_recover_reminders(hass, bridge.entry))
+    await asyncio.wait_for(started.wait(), 5)
+    deleted = asyncio.create_task(bridge.local.async_delete_item(previous.id))
+    created = asyncio.create_task(
+        bridge.local.async_create_item(item(name="New", warning_thresholds=[]))
+    )
+    # MemoryStorage commits without yielding. Reconciliation may queue after that.
+    await asyncio.sleep(0)
+    try:
+        assert [x.name for x in bridge.local.list_items()] == ["New"]
+    finally:
+        resume.set()
+    success, _, added = await asyncio.gather(reconnect, deleted, created)
+    assert success
+    rows = await bridge.remote.async_list()
+    assert len(rows) == 3 and {row.source_id for row in rows} == {added.id}
