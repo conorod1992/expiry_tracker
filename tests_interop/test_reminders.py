@@ -9,8 +9,10 @@ from custom_components.reminders import services as rs
 from custom_components.reminders.delivery import DeliveryDispatcher
 from custom_components.reminders.interop_manager import InteropReminderManager
 from custom_components.reminders.storage import ReminderStore
+from homeassistant.core import Context
 from homeassistant.util import dt as dt_util
 
+from custom_components.expiry_tracker.const import RENEWAL_REQUESTED_EVENT
 from custom_components.expiry_tracker.helpers import local_date
 from custom_components.expiry_tracker.manager import ExpiryTrackerManager
 from custom_components.expiry_tracker.reminder_recovery import async_recover_reminders
@@ -155,3 +157,53 @@ async def test_remote_dismiss_across_reload_and_transition(hass, bridge, freezer
         assert bridge.sink.deliveries == ["actionable", "urgent"]
     finally:
         unsub()
+
+
+@pytest.mark.parametrize("kind", ["renew", "cancel"])
+async def test_real_external_action(hass, bridge, hass_owner_user, kind):
+    """Use the actual Reminders lifecycle payload and service, including occurrence IDs."""
+    requests = []
+    notices = []
+
+    async def requested(event):
+        requests.append(event.data)
+
+    async def notify(call):
+        notices.append(call.data)
+
+    stop = hass.bus.async_listen(RENEWAL_REQUESTED_EVENT, requested)
+    hass.services.async_register("persistent_notification", "create", notify)
+    try:
+        record = await bridge.local.async_create_item(
+            item(days=16, warning_thresholds=[], action_type=kind, recurrence_months=12)
+        )
+        reminder = next(
+            r for r in await bridge.remote.async_list() if r.source_event == "actionable"
+        )
+        await hass.services.async_call(
+            "reminders",
+            "external_action",
+            {
+                "reminder_id": reminder.id,
+                "occurrence_id": reminder.current_occurrence_id,
+                "external_action_id": "renewed",
+            },
+            context=Context(user_id=hass_owner_user.id),
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+        current = bridge.local.get_item(record.id)
+        assert current.expiry_date == record.expiry_date
+        if kind == "cancel":
+            assert current.closed and current.last_completed_at
+            assert not requests and not notices
+            assert not await bridge.remote.async_list()
+        else:
+            assert not current.closed
+            assert len(requests) == len(notices) == 1
+            assert requests[0]["item_id"] == record.id
+            assert requests[0]["suggested_expiry_date"] > record.expiry_date.isoformat()
+            assert f"?renew={record.id}" in notices[0]["message"]
+    finally:
+        stop()
+        hass.services.async_remove("persistent_notification", "create")

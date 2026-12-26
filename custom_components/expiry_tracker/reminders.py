@@ -523,47 +523,60 @@ class ReminderBackend:
             item.closed
             or not item.enabled
             or not item.requires_action
-            or data.get("user_id", self.owner_user_id) != self.owner_user_id
+            or data.get("user_id") != self.owner_user_id
             or source_event != calculate_state(item, local_today()).attention_stage
         ):
             return
-        if data.get("action") not in {"dismissed", "acknowledged", "external_action_selected"}:
+        # Accept the actual Reminders 3.0 action and the existing event alias.
+        # Only a committed, current occurrence can
+        # dismiss an alert, start a renewal or complete a cancellation.
+        action = data.get("action")
+        external = action in ("external_action", "external_action_selected")
+        if external:
+            if data.get("external_action_id") != "renewed":
+                return
+        elif action not in ("dismissed", "acknowledged"):
             return
-        if reminder_id := data.get("reminder_id"):
-            try:
-                rows = await self._list(item.id)
-            except Exception:
-                self.failed_ids.add(item.id)
-                return
-            if not any(
-                self._id(row) == reminder_id
-                and row.get("source_event") == source_event
+        reminder_id, occurrence_id = data.get("reminder_id"), data.get("occurrence_id")
+        if not reminder_id or not occurrence_id:
+            return
+        try:
+            rows = await self._list(item.id)
+        except Exception:
+            self.failed_ids.add(item.id)
+            return
+        if not any(
+            self._id(row) == reminder_id
+            and row.get("source_event") == source_event
+            and row.get("current_occurrence_id") == occurrence_id
+            and str(row.get("message", "")).endswith(f"Expires {item.expiry_date.isoformat()}.")
+            and any(
+                isinstance(occurrence, dict)
+                and occurrence.get("id") == occurrence_id
                 and (
-                    not data.get("occurrence_id")
-                    or row.get("current_occurrence_id") == data["occurrence_id"]
+                    occurrence.get("external_action_id") == "renewed"
+                    if external
+                    else occurrence.get("status") in ("acknowledged", "dismissed")
                 )
-                and str(row.get("message", "")).endswith(f"Expires {item.expiry_date.isoformat()}.")
-                for row in rows
-            ):
-                return
-            try:
-                if self.manager.get_item(item.id).revision != item.revision:
-                    return
-            except ItemNotFoundError:
-                return
+                for occurrence in (row.get("occurrence_history") or [])
+            )
+            for row in rows
+        ):
+            return
         try:
             if (
-                data.get("action") == "external_action_selected"
-                and data.get("external_action_id") == "renewed"
+                not self.manager.active
+                or not self.hass.data.get(_ACTIVE_DATA_KEY)
+                or self.manager.get_item(item.id).revision != item.revision
+                or calculate_state(item, local_today()).attention_stage != source_event
             ):
+                return
+            if external:
                 if item.action_type == "cancel":
                     await self.manager.async_complete(item.id, expected_revision=item.revision)
                 else:
                     await self._request_renewal(item)
-            elif (
-                data.get("action") in {"dismissed", "acknowledged"}
-                and not calculate_state(item, local_today()).acknowledged
-            ):
+            elif not calculate_state(item, local_today()).acknowledged:
                 await self.manager.async_acknowledge(
                     item_id, stage=source_event, expected_revision=item.revision
                 )

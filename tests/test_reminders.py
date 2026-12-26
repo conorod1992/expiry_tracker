@@ -17,7 +17,7 @@ from custom_components.expiry_tracker.reminders import (
     uses_reminders,
 )
 
-from .conftest import MemoryStorage, item_data
+from .conftest import MemoryStorage, item_data, lifecycle_event
 
 
 class Services:
@@ -286,6 +286,7 @@ async def test_dismiss_lifecycle_acknowledges_only_matching_stage(backend):
         SimpleNamespace(
             data={
                 "source": "expiry_tracker",
+                **lifecycle_event(adapter, item),
                 "action": "dismissed",
                 "source_id": item.id,
                 "source_event": "actionable",
@@ -323,6 +324,7 @@ async def test_external_renewed_requests_confirmation_without_renewing(backend):
         SimpleNamespace(
             data={
                 "source": "expiry_tracker",
+                **lifecycle_event(adapter, item, external=True),
                 "action": "external_action_selected",
                 "external_action_id": "renewed",
                 "source_id": item.id,
@@ -476,6 +478,7 @@ async def test_late_events_cannot_dismiss_new_cycle_or_another_user(backend):
     old = {
         "id": "old-reminder",
         "current_occurrence_id": "old-occurrence",
+        "occurrence_history": [{"id": "old-occurrence", "status": "acknowledged"}],
         **adapter._milestones(item)["actionable"],
     }
     await manager.async_renew(item.id, date(2028, 8, 19))
@@ -489,16 +492,48 @@ async def test_late_events_cannot_dismiss_new_cycle_or_another_user(backend):
         "source_id": item.id,
         "source_event": "actionable",
         "action": "dismissed",
+        "user_id": "owner-user",
         "reminder_id": "old-reminder",
         "occurrence_id": "old-occurrence",
     }
     await adapter.async_lifecycle(SimpleNamespace(data=event))
     for override in (
-        {"user_id": "other", "reminder_id": None},
+        {"user_id": "other"},
+        {"reminder_id": None},
+        {"occurrence_id": None},
         {"source_event": "urgent", "reminder_id": None},
     ):
         await adapter.async_lifecycle(SimpleNamespace(data={**event, **override}))
     assert not manager.get_item(item.id).acknowledged
+
+
+async def test_incomplete_or_uncommitted_reminder_events_do_not_change_items(backend):
+    adapter, manager = backend
+    adapter.hass.data["expiry_tracker_reminders_active"] = True
+    item = await manager.async_create_item(
+        item_data(actionable_mode="immediate", action_type="cancel")
+    )
+    event = {
+        **lifecycle_event(adapter, item, external=True),
+        "source": "expiry_tracker",
+        "source_id": item.id,
+        "source_event": "actionable",
+        "action": "external_action",
+        "external_action_id": "renewed",
+    }
+    for key in ("reminder_id", "occurrence_id", "user_id", "external_action_id"):
+        await adapter.async_lifecycle(SimpleNamespace(data={**event, key: None}))
+        assert manager.get_item(item.id) == item
+    for changes in (
+        {"occurrence_id": "previous"},
+        {"action": "acknowledged"},
+        {"user_id": "other"},
+    ):
+        await adapter.async_lifecycle(SimpleNamespace(data={**event, **changes}))
+        assert manager.get_item(item.id) == item
+    adapter._list.return_value[0]["occurrence_history"][0]["external_action_id"] = None
+    await adapter.async_lifecycle(SimpleNamespace(data=event))
+    assert manager.get_item(item.id) == item
 
 
 async def test_partial_opt_out_holds_only_uncleared_items(backend):
