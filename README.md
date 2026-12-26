@@ -24,7 +24,7 @@ Everything is stored locally in Home Assistant. Expiry Tracker does not require 
 
 - Dedicated **Expiry Tracker** page in the Home Assistant sidebar
 - Warning, actionable, urgent and expiry dates
-- Clear **Needs your attention**, **Coming up** and **Later** sections
+- **Needs attention**, **Coming up** and **Later and disabled** groups
 - Search, filtering and sorting
 - Completion and renewal history
 - Optional Home Assistant notifications
@@ -32,7 +32,7 @@ Everything is stored locally in Home Assistant. Expiry Tracker does not require 
 - Home Assistant sensors and calendar
 - Optional sensor for each individual item
 - Actions for use in automations
-- Read-only Assist/LLM access where supported
+- Opt-in item sharing with Assist, renewal previews and optional administrator tools to add, edit and remove items
 - Local storage with no telemetry or external network access
 
 ---
@@ -191,92 +191,45 @@ Urgent takes precedence over actionable.
 
 # The sidebar
 
-Expiry Tracker organises items by what you are likely to need next rather than presenting one large administration table.
+**Cards** groups the current page by what needs attention. **Timeline** shows enabled items by expiry. **Archive** shows retained items, including their dates and reasons in the detail view. Select a title to see the details. On a small screen, use **Next dates** to expand the summary and **Filters** to reveal more controls.
 
-## Needs your attention
+The summary covers the whole collection. Search, category, status and other filters apply before paging in groups of 100. The result count shows which rows you are viewing. Custom categories appear alongside the built-in ones. Administrators can search aliases too.
 
-Contains items which are actionable, urgent or expired and currently need attention.
+| Group | What belongs here |
+| --- | --- |
+| Needs attention | An open, urgent or expired stage you haven't dismissed. An item can be urgent before you can act. |
+| Dismissed · still outstanding | You've silenced this stage. A later stage can ask for attention again. |
+| Expired · no action needed | An expiry-only item whose date has passed. |
+| Coming up | Items approaching a warning or expiry, including important dates. |
+| Later and disabled | More distant dates and items you have paused. |
 
-These items provide quick actions such as:
+Administrators can use **Select shown** to work on the visible rows on this page. Collapsed groups, other pages and filtered-out items stay untouched. Check the names and count in the confirmation dialog. **Undo** reverses successful changes if the records still match. If part of the batch fails, review the reported items before trying again.
 
-- The configured completion action, such as **Mark as renewed** or **Mark as checked**
-- **Dismiss reminder**
-
-## Dismissed — still outstanding
-
-Dismissing a reminder does **not** complete the underlying task.
-
-It simply tells Expiry Tracker that you do not want to be reminded about that particular stage again.
-
-The item remains visible here because the underlying expiry is still outstanding.
-
-If it later reaches another stage—for example, moving from **Ready to deal with** to **Urgent**—it can ask for your attention again.
-
-## Expired — no action needed
-
-Items configured for informational tracking only can expire without becoming work you need to complete. They are kept in a separate informational section and do not create an attention reminder to dismiss.
-
-## Coming up
-
-Contains enabled items which are approaching their warning, actionable or expiry dates.
-
-High-priority items may also appear here.
-
-## Later / inactive
-
-Contains items which are further away, together with disabled items.
-
-This keeps them available without allowing distant dates to dominate the main view.
-
-## Archived items
-
-Archived items keep their history but no longer take part in active reminders, sensors, calendar entries or expiry views.
-
-An archived item can be reopened later without recreating it or losing its history.
+Archiving retains the item and history, and stops its active reminders, sensors and calendar events. Open its details to review it or choose **Reopen**. **Delete** permanently removes the item and its history.
 
 ---
 
 # Adding and editing items
 
-The item editor is divided into sections so that common settings appear first and more specialised options can be left alone unless needed.
+Choose **Add item** or open an item and select **Edit**. Choose **Track expiry only** for a date you just want to monitor. For an item that needs work, select a completion action and when you can start.
 
-## Basic details
+## Dates and reminders
 
-Set the item's name, category, expiry date and other basic information.
+- Enter a name, category and expiry. Choose an existing category or type your own.
+- The action window can be open at any time, start on a fixed date or open a number of days or calendar months before expiry. For instance, a passport might be renewable nine months ahead and a policy might open for quotes 30 days ahead.
+- Set an urgent threshold in days. An urgent item can still have a future opening date.
+- Advance warnings use fixed days. A 180-day warning is approximately six months. The editor previews the actual dates. Enter comma-separated days or use the presets. Zero means the expiry day.
+- With built-in notifications, repeat reminders can continue until you dismiss that stage. With Reminders, use its snooze, dismissal and escalation controls.
 
-## When can you deal with it?
+## Completion, sharing and edits
 
-This controls the **actionable date**.
+Choose renew, replace, review, re-test, re-register, check or a custom action. Pick a renewal interval, use **Custom months** for 1 to 1,200 months, or enter a date each time. **Cancel / end** archives the item when you complete it.
 
-Use it when an item cannot or does not need to be dealt with immediately.
+Enter one alias per line. Commas within an alias and line breaks in notes are preserved. **Create an individual sensor** and **Share this item with Assist** are separate choices. See [Assist and LLM access](#assist-and-llm-access) before sharing.
 
-For example:
+The editor saves only changed fields. A concurrent renewal can coexist with a notes edit. For competing changes, **Review latest** compares the current record with your draft. You can apply your draft to that version for review or discard your draft. If someone deletes the record, **Keep as new item** starts a separate draft with sharing and individual sensor creation turned off.
 
-- Passport renewal opens 9 months before expiry
-- Insurance quotes become available 30 days before expiry
-- A professional registration portal opens on a particular date
-
-If there is no waiting period, you can simply allow the item to be dealt with **Any time**.
-
-## Reminders
-
-You can create one or more advance warning points.
-
-Common values are available as presets, or you can enter your own number of days.
-
-With built-in notifications, **Repeat until dismissed** can keep repeating the current actionable, urgent or expiry reminder until you dismiss that stage. When the optional Reminders integration handles delivery, snoozing, dismissal and escalation are managed there instead.
-
-## Action & repeat
-
-Choose what completing the real-world task means for the item. Expiry Tracker supports common actions such as renew, replace, review, re-test, re-register and check, plus custom wording.
-
-For actions that continue tracking the item, you can configure a typical repeat period so Expiry Tracker can suggest the next expiry date after completion. The date is **never changed automatically**.
-
-For **Cancel / end**, completing the task archives the item while retaining its history instead of asking for another expiry date.
-
-## Advanced
-
-Less commonly needed options are kept here, including search aliases, the optional per-item Home Assistant sensor and whether the item is active.
+A rejected save leaves the draft in the editor. If Home Assistant times out, check the current item before trying again. A request may have finished even if its response was lost. Save or discard your draft before leaving the panel.
 
 ---
 
@@ -357,55 +310,33 @@ For actions that continue tracking the item, Expiry Tracker will:
 - Reset its reminder/dismissal state
 - Begin tracking the new expiry
 
-A **Cancel / end** action archives the item instead of asking for a new expiry date.
+For recurring items the suggestion advances by whole intervals to the first future date. A fixed opening date keeps the same lead time unless you change it in the preview. Check the next opening, urgent and warning dates before confirming. To record a missed renewal, enter a date after the previous expiry and explicitly confirm if that date is today or earlier.
+
+A **Cancel / end** action archives the item and records the cancellation. It needs no new date.
 
 ---
 
 # Notifications
 
-Expiry Tracker can optionally send notifications through a normal Home Assistant `notify` service.
+In **Settings → Devices & services → Expiry Tracker**, open the integration options. Defaults apply to new items. Enter warning offsets such as `90, 30, 7` in days, from 0 to 36,500. Leave the field blank for no advance warnings.
 
-To configure built-in notifications:
+For built-in notifications, enter a Home Assistant `notify` action such as `notify.mobile_app_my_phone`. If using `notify.send_message`, enter a notify entity such as `notify.my_phone` as the target. For other notify actions, use the optional target supported by that action. Leave the action blank to turn off built-in delivery.
 
-1. Go to **Settings → Devices & services**.
-2. Find **Expiry Tracker**.
-3. Open its configuration/options.
-4. Enter the notification service you want to use.
+Administrators can expand the delivery status in the sidebar and choose **Send test** or **Test built-in fallback**. The test uses a fixed message and the saved destination. A successful call means Home Assistant accepted it. Check the receiving device too.
 
-For example:
+Expiry Tracker checks at startup and hourly. It sends the most relevant enabled milestone, including warning, opening, urgent and expiry notifications. Dismissing a stage suppresses its first and repeating alerts. A new stage or renewal can notify again.
 
-```text
-notify.mobile_app_my_phone
-```
-
-You can leave this blank if you prefer to create your own Home Assistant automations using Expiry Tracker's sensors and actions.
-
-Depending on the item settings, notifications can be sent for:
-
-- Warning points
-- First becoming actionable
-- Becoming urgent
-- Expiry
-
-Notifications can optionally repeat until that stage is dismissed.
-
-Expiry Tracker checks for notification changes hourly. It avoids repeatedly sending a one-off notification for the same transition.
+Delivery receipts are saved in groups of up to 25 successful sends and at the end of each sweep. Failed calls remain eligible for retry while the event is current. If a restart or storage fault interrupts a batch, alerts already sent in that batch may repeat. Notification providers and Home Assistant storage do not share a transaction.
 
 ---
 
 # Optional Reminders integration
 
-Expiry Tracker can also work with the separate **Reminders** integration when it is installed.
+If you use [Reminders](https://github.com/conorod1992/reminders-ha) (tested with 3.0.0), enable **Use Reminders** in the sidebar or integration options. Configure a built-in destination as well if you want fallback delivery.
 
-This is entirely optional. You do **not** need Reminders to use Expiry Tracker.
+Expiry Tracker keeps its own milestones synchronised with Reminders. On overlapping dates, the action or urgency milestone takes priority over a duplicate warning. Warning reminders are informational. Dismissal of the current stage works from either side. Snoozes remain in Reminders. A request to complete an item opens a review in the administrator's panel or waits while a draft is open.
 
-When the integration is available:
-
-- Warning milestones are treated as informational reminders.
-- Enabled actionable, urgent and expiry milestones remain outstanding until dismissed or the underlying task is completed.
-- A completion action can take you back to Expiry Tracker to confirm the next expiry date when one is required.
-
-Selecting a completion action from a Home Assistant notification does not silently change the expiry date. Expiry Tracker still asks you to confirm or edit the new date first when the item continues tracking.
+Check the status if a service is unavailable or individual records fail. Recovery retries every five minutes and rechecks the collection daily. A failed record can fall back to built-in alerts after its remote reminders have been cleared. Other records keep using Reminders. Pending cleanup means previous reminders may still arrive.
 
 ---
 
@@ -413,20 +344,20 @@ Selecting a completion action from a Home Assistant notification does not silent
 
 You do not need to use these entities to use Expiry Tracker. They are provided for dashboards, templates and automations.
 
-Expiry Tracker creates collection-level entities including:
+The following are example entity IDs from a fresh installation. Renames and existing entity registries can change these. Find yours under **Settings → Devices & services → Expiry Tracker → Entities**.
 
 | Entity | Purpose |
 |---|---|
 | `sensor.next_expiry` | The next enabled item to expire |
-| `sensor.next_actionable_expiry` | The next outstanding item that can be acted on |
-| `sensor.expiry_tracker_actionable` | Number of items requiring attention |
-| `sensor.expiry_tracker_urgent` | Number of urgent items |
-| `sensor.expiry_tracker_expired` | Number of expired items |
-| `calendar.expiry_tracker` | Calendar containing enabled expiry dates |
+| `sensor.next_actionable_expiry` | Earliest expiry currently needing attention, including urgent items before their opening date |
+| `sensor.actionable` | Number of items requiring attention |
+| `sensor.urgent` | Number of urgent items |
+| `sensor.expired` | Number of expired items |
+| `calendar.expiries` | Calendar containing enabled expiry dates |
 
 ## Per-item sensors
 
-When **Create a Home Assistant sensor for this item** is enabled, Expiry Tracker also creates a date sensor for that particular item.
+When **Create an individual sensor** is enabled, Expiry Tracker also creates a date sensor for that particular item.
 
 Its attributes include information such as:
 
@@ -454,6 +385,7 @@ expiry_tracker.create_item
 expiry_tracker.update_item
 expiry_tracker.delete_item
 expiry_tracker.renew_item
+expiry_tracker.complete_item
 expiry_tracker.close_item
 expiry_tracker.reopen_item
 expiry_tracker.acknowledge_item
@@ -485,36 +417,83 @@ response_variable: admin_due
 
 The returned data can then be used later in the automation or script.
 
-Items are identified internally using a stable `item_id`. This means automations can continue referring to an item even if its displayed name changes.
+Use **Copy ID** in the item details for a known record. For a lookup by name, this example stops when the search returns zero or multiple matches. It uses the returned revision so a concurrent edit causes the action to fail safely. Review the current item before trying again.
+
+```yaml
+sequence:
+  - action: expiry_tracker.search_items
+    data:
+      query: "Vehicle insurance"
+      limit: 2
+    response_variable: matches
+  - condition: template
+    value_template: "{{ matches['count'] == 1 }}"
+  - action: expiry_tracker.update_item
+    data:
+      item_id: "{{ matches['items'][0]['id'] }}"
+      expected_revision: "{{ matches['items'][0]['revision'] }}"
+      important: true
+```
+
+`get_actionable` returns items requiring attention. `get_upcoming` includes today and skips overdue items. `get_between` uses inclusive local dates. User-initiated writes require an administrator. Home Assistant's own automations can also call these actions.
+
+For changes to an existing record, `expected_revision` is optional for compatibility. Send the latest `revision` when possible. `complete_item` follows the configured action. It archives a cancellation and records completion. For continuing items, provide `new_expiry_date` or configure recurrence. You can also supply `new_actionable_from` for a fixed opening date. `renew_item` rejects cancellations. A simple `close_item` archives without recording completion.
 
 ---
 
 # Assist and LLM access
 
-This is an advanced optional feature.
+## Choose what to share
 
-Where supported by Home Assistant's LLM/Assist system, Expiry Tracker can provide a read-only `query_expiry_items` tool.
+1. Open **Settings → Devices & services → Expiry Tracker**. **Allow Assist to read shared items** is on by default. Turn it off to disable all Expiry Tracker tools.
+2. As an administrator, edit each item you want Assist to see and tick **Share this item with Assist**. This defaults to off for existing items on upgrade and for new items created in the panel. An empty result after upgrading may mean you haven't shared anything yet.
+3. Select the **Assist** API in a compatible conversation agent. Start a fresh conversation if the agent caches its tool list. Ask “Which of my shared items expire in the next six months?”
 
-This allows a compatible conversation agent to answer questions such as:
+Queries require an active signed-in user and apply to the shared collection. Any such user with access to the agent can ask about enabled shared records. Searches can match aliases. Tool results include names, IDs, categories, dates, status and action information. Notes, alias lists, event history and delivery records stay out of these results. Completion queries use the latest completion for each item and can include a completed cancellation in the archive.
 
-- “When does my passport expire?”
-- “When can I renew my passport?”
-- “What admin do I need to deal with?”
-- “What becomes actionable this month?”
-- “What expires in the next six months?”
-- “Is anything urgent?”
+**Sharing controls these integration tools only.** Check your other Home Assistant settings too. Entity exposure, calendar access, automations, the sidebar and notification destinations are independent. For instance, a summary sensor may identify an item even when it is unshared. A hosted conversation agent can receive the prompts and tool results.
 
-Queries can be filtered by things such as:
+## Available tools
 
-- Actionable items
-- Urgent items
-- Expired items
-- Items due within a number of days
-- Category
-- High-priority items
-- Name or alias
+| Tool | Purpose and example input |
+| --- | --- |
+| `expiry_tracker__query_expiry_items` | Search the shared collection. `{}` lists the first page. `{"query":"vehicle","due_within_months":6}` uses calendar months. |
+| `expiry_tracker__get_item` | Explain dates, dismissal and next action for one result. Pass its exact `item_id`. |
+| `expiry_tracker__preview_renewal` | Preview the next expiry, opening, urgency and warnings, or show that cancellation would archive the item. Pass `item_id` and, if needed, `new_expiry_date` and `new_actionable_from`. Nothing is saved. |
+| `expiry_tracker__add_item` | Propose an enabled **shared** item, for example `{"name":"Travel pass","expiry_date":"2028-08-31","recurrence_months":12}`. |
+| `expiry_tracker__edit_item` | Propose changes by `item_id`. Supply just the fields to change. Setting `recurrence_months` to 0 clears the interval. Changing the expiry here is a correction and records no completion. |
+| `expiry_tracker__remove_item` | Propose permanent deletion by `item_id`, including history. For a reversible archive, use the panel. |
 
-The LLM access is intentionally **read-only**. A conversation agent cannot use this tool to create, delete or renew your items.
+The first three are read-only. The other three require additional configuration and administrator approval. Edits and removal apply only to open, enabled, shared items. Tools can set basic details, importance, action, opening window, urgent threshold and recurrence. Use the editor for notes, aliases, sharing, entity exposure and notification settings.
+
+## Asking precise questions
+
+Use `view` to select `all`, `next_expiry`, `next_actionable`, `expiring_this_year`, `recently_completed` or `dismissed_outstanding`. Filters apply before ranking. Recent completions default to a 90-day lookback. The response includes `as_of`, `timezone`, `total`, `count`, `has_more` and `next_offset`. Follow `next_offset` with the same filters and `offset` for the next page. The default `limit` is 25 with a maximum of 100.
+
+- Use `due_within_days` or `due_within_months` for an expiry horizon starting today. Add `include_overdue: true` to include older expiries. Use one horizon or an explicit range.
+- For a local date range, choose `date_field` of `expiry`, `actionable` or `completed`. Both endpoints are inclusive. For example, “What becomes actionable in January 2027?” uses the request below. Add `include_already_open: true` to include existing windows, including any-time items.
+- `actionable_only` means the item needs attention. `window_open_only` means you can act now. `urgent_before_open` explains why an item can be urgent while you still have to wait. `next_actionable` skips dismissed stages by default. Use `include_dismissed` to override it.
+
+```json
+{
+  "date_field": "actionable",
+  "start": "2027-01-01",
+  "end": "2027-01-31",
+  "include_dismissed": false,
+  "limit": 10
+}
+```
+
+## Enable administrator changes
+
+**Writes are off by default.** Enable both the read option and **Allow administrators to add, edit and remove shared items with LLM tools**. In the conversation agent select the **Home Assistant** management API on Core 2026.12, or **Expiry Tracker management** on tested earlier versions (2026.8 and 2026.10). The management API includes the read tools. Check the other powers granted by your selected API before enabling it for a trusted agent.
+
+1. For an edit or removal, search first. If several records match, ask which one to use. Supply the returned `id` as `item_id`.
+2. The first call creates a proposal. Review the exact item, proposed changes and any permanent deletion. Creating an item through Assist shares it with Assist.
+3. The same administrator can open `review_path` when the panel is enabled and approve or cancel there. Alternatively, after explicit approval in a later conversation turn, the agent can call the **same tool** with only `{"confirmation_id":"<value from proposal>"}`.
+4. Only a successful confirmation saves the change. The proposal expires after five minutes, is single-use, and is invalidated on reload. If the record changed, request a new preview.
+
+A different Home Assistant context is required for conversational confirmation. The integration cannot independently prove what a person said to an agent. Only enable changes for an agent you trust to ask and wait for approval. Keep writes disabled if you need all changes to be made manually.
 
 ---
 
@@ -557,9 +536,11 @@ Diagnostics deliberately exclude personal item details such as:
 
 Diagnostics contain aggregate counts, counts for the built-in categories, integration/storage versions and non-sensitive collection-wide options. Notification identifiers are redacted, and custom categories are reported only as anonymous counts.
 
-History is limited to 50 entries per item.
+Signed-in household users can see the shared human collection in the panel, including unshared Assist items. Only administrators can change it through the panel. Viewer details and ordinary user queries omit notes, alias lists, history, archive reasons and delivery logs. Trusted automations and administrators can access the full records.
 
-Expiry Tracker also validates its stored data during setup rather than silently replacing damaged or malformed data with an empty collection.
+History is limited to 50 entries per item. The latest known completion is retained separately.
+
+Expiry Tracker validates stored records before setup, writes atomically and checks that Home Assistant can read back the saved data. When setup detects damaged or quarantined data, keep the original files and restore a known good Home Assistant backup before re-enabling tracking. If the panel reports an unverified write, check free space, permissions and the Home Assistant logs. Review the latest item before retrying.
 
 ---
 
@@ -593,7 +574,7 @@ Check that the configured notification service exists in Home Assistant and is e
 notify.mobile_app_my_phone
 ```
 
-You can test the notification service separately from **Developer tools → Actions**.
+Expand the delivery status in the sidebar. Use **Send test** for built-in delivery or **Test built-in fallback** if you use Reminders. Check the configured target and receiving device. For events managed by Reminders, check its delivery settings as well.
 
 ## I dismissed something but it is still shown
 
@@ -619,14 +600,35 @@ Please avoid including sensitive personal information in screenshots or logs.
 
 # Development
 
-The following section is intended for contributors rather than normal installation.
+Use Linux with Python 3.14.2 or newer in the 3.14 series and Node 24.19.0. Create a separate virtual environment for each Core version. For the standard October development environment run these commands from the repository root.
 
 ```bash
+python3.14 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements/ha-2026.10.txt
 python -m pip install -e '.[dev]'
-pytest
+python -m pip check
+python -m pytest --cov=custom_components.expiry_tracker --cov-report=term
 ruff format --check .
 ruff check .
 mypy custom_components/expiry_tracker
+node --test tests/*.test.mjs
 ```
 
-The repository is also structured for HACS and Home Assistant `hassfest` validation.
+For the companion suite check out [Reminders 3.0.0](https://github.com/conorod1992/reminders-ha/tree/2aab1dbe207d63d10c94a2a88dcf8da23f939819) in a sibling `reminders-ha` directory, then run `PYTHONPATH=../reminders-ha python -m pytest tests_interop`. The tests use its real service validators and manager.
+
+The [validation workflow](.github/workflows/validate.yml) installs separate pinned environments and checks the integration with HACS and Hassfest.
+
+| Core | Checks |
+| --- | --- |
+| 2026.8.0 | Minimum supported Core with the full fixture-based test suite |
+| 2026.10.4 | Full suite, static checks, Node behaviour tests and Reminders compatibility |
+| 2026.12.3 | Tests independent of the older fixture plugin, static checks and live Home Assistant with Chromium |
+
+For the live suite, use a fresh environment with `requirements/ha-2026.12.txt`. Run `python -m playwright install --with-deps chromium --only-shell` and then `python tests_live/smoke.py`. Optionally pass a screenshot output directory. It uses a temporary local configuration and synthetic users. An intentional storage write failure is logged and checked before reload.
+
+Keep each Core, matching frontend and compatible fixture dependencies together when refreshing the pins. Resolve upgrades in a clean environment, run `pip check` and repeat the corresponding workflow jobs.
+
+## Releases
+
+Dispatch **Release** from `main` with the target version in `X.Y.Z` form. The workflow validates the staged candidate before publishing. If publication stops after the metadata commit or tag, rerun with the same version while that exact release commit is still at the tip of `main`. Conflicting tags, unexpected file changes or existing releases require inspection. The tests simulate publishing in temporary Git histories.
