@@ -105,8 +105,8 @@ export function summaryView(summary, locale, expanded = false) {
   const work = summary.next_actionable,
     next = summary.next;
   return `<div class="summary">
-    <button class="metric" data-action="attention"><span>Needs attention</span><strong>${summary.attention}</strong></button>
-    <button class="metric" data-action="urgent"><span>Urgent</span><strong>${summary.urgent}</strong></button>
+    <button type="button" class="metric" data-action="attention"><span>Needs attention</span><strong>${summary.attention}</strong></button>
+    <button type="button" class="metric" data-action="urgent"><span>Urgent</span><strong>${summary.urgent}</strong></button>
     ${button("dates", "Next dates", "calendar-clock-outline", "quiet dates", `aria-expanded="${expanded}"`)}
     ${box(next, "Next expiry", "calendar-end", next && shortDate(next.expiry_date, locale))}
     ${box(work, "Next action", "calendar-start", work && (work.actionable ? "Ready now" : shortDate(work.actionable_date, locale)))}

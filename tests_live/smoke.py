@@ -209,7 +209,9 @@ async def fixture(hass):
             action_type="custom",
             custom_action_label='Check "cover"',
         )
-        await create("Inactive document", 30, "Other", enabled=False)
+        # A disabled record can be within its urgent date range. It must not
+        # appear when following the summary's enabled-only count.
+        await create("Inactive document", 4, "Other", enabled=False)
         await create("Travel pass", 530, "Identity/document")
         await create("Water filter", 45, "Custom supplies", requires_action=False)
         await hass.async_block_till_done()

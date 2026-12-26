@@ -384,8 +384,12 @@ class ExpiryTrackerPanel extends HTMLElement {
     for (const btn of this.shadowRoot.querySelectorAll(".modes button")) {
       btn.setAttribute("aria-pressed", String(btn.dataset.action === "view-" + this.mode));
     }
-    for (const key of ["enabled", "sort"])
-      this.$(`[data-filter="${key}"]`).disabled = this.mode === "timeline";
+    for (const [key, fixed] of [["enabled", "true"], ["sort", "expiry"]]) {
+      const field = this.$(`[data-filter="${key}"]`);
+      field.disabled = this.mode === "timeline";
+      field.value = field.disabled ? fixed : this.filters[key];
+    }
+    this.$("[data-filter=actionable]").disabled = this.mode === "archive";
     this.$("[data-action=filters]").classList.toggle("on", this.filtered);
     this.renderBulk();
   }
@@ -645,6 +649,7 @@ class ExpiryTrackerPanel extends HTMLElement {
           ...FILTERS,
           actionable: name === "attention",
           status: name === "urgent" ? "urgent" : "",
+          enabled: name === "clear-filters" ? "" : "true",
         };
         this.offset = 0;
         this.collapsed.clear();
