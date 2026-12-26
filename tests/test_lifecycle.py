@@ -22,6 +22,7 @@ async def test_overdue_recurrence_advances_to_next_future_expiry():
     assert renewed.expiry_date == date(2027, 8, 19)
     assert renewed.history[-1] == {
         "type": "renewed",
+        "completion": "renew",
         "at": renewed.updated_at,
         "previous_expiry_date": "2024-08-19",
         "new_expiry_date": "2027-08-19",

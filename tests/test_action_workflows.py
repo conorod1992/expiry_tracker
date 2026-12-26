@@ -7,7 +7,7 @@ from custom_components.expiry_tracker.manager import ExpiryTrackerManager
 from custom_components.expiry_tracker.models import ExpiryItem, ItemValidationError
 from custom_components.expiry_tracker.reminders import ReminderBackend
 
-from .conftest import MemoryStorage, item_data
+from .conftest import MemoryStorage, item_data, lifecycle_event
 
 
 class Services:
@@ -141,6 +141,7 @@ async def test_cancel_completion_closes_item(monkeypatch):
         SimpleNamespace(
             data={
                 "source": "expiry_tracker",
+                **lifecycle_event(adapter, item, external=True),
                 "action": "external_action_selected",
                 "external_action_id": "renewed",
                 "source_id": item.id,

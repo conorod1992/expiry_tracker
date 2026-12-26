@@ -160,6 +160,8 @@ async def test_settings_reports_native_delivery_when_reminders_are_inactive(hass
 
 async def test_settings_reports_reminders_as_the_active_delivery_backend(hass, hass_ws_client):
     client = await setup(hass, hass_ws_client)
+    for service in ("create", "list", "update", "delete", "external_action"):
+        hass.services.async_register("reminders", service, lambda call: None)
     hass.data["expiry_tracker_reminders_active"] = True
     await client.send_json_auto_id({"type": "expiry_tracker/settings"})
     result = await client.receive_json()
@@ -184,3 +186,196 @@ async def test_settings_and_delivery_update_use_existing_reminders_option(hass, 
     assert "capabilities" not in updated["result"]
     entry = hass.config_entries.async_entries(DOMAIN)[0]
     assert entry.options == {CONF_USE_REMINDERS: True}
+
+
+async def _call(client, command, **args):
+    await client.send_json_auto_id({"type": "expiry_tracker/" + command, **args})
+    return await client.receive_json()
+
+
+async def test_non_admin_projections_and_all_new_commands(
+    hass, hass_ws_client, hass_read_only_access_token
+):
+    key = str(uuid4())
+    item = item_data(
+        id=key,
+        notes="admin-only",
+        aliases=["alternate"],
+        closed_reason="hidden",
+        closed=True,
+        history=[{"type": "closed", "reason": "admin-only"}],
+    )
+    client = await setup(hass, hass_ws_client, hass_read_only_access_token, records=[item])
+    detail = (await _call(client, "get", item_id=key))["result"]
+    page = (await _call(client, "list", closed=True))["result"]
+    for row in [detail, page["items"][0]]:
+        assert row["name"] == "Passport"
+        assert (
+            not {"history", "notes", "aliases", "closed_reason", "last_notifications"} & row.keys()
+        )
+    for command, payload in [
+        ("test_notification", {}),
+        ("preview_renewal", {"item_id": key}),
+        ("complete", {"item_id": key}),
+        ("proposal", {"action": "review", "confirmation_id": "other"}),
+    ]:
+        result = await _call(client, command, **payload)
+        assert not result["success"] and result["error"]["code"] == "unauthorized"
+
+
+async def test_revision_and_preview_agree_with_completed_cycle(hass, hass_ws_client):
+    client = await setup(hass, hass_ws_client)
+    created = (
+        await _call(
+            client,
+            "create",
+            name='Confirm "Quotes"',
+            expiry_date="2020-12-31",
+            actionable_mode="date",
+            actionable_from="2020-12-01",
+            recurrence_months=12,
+        )
+    )["result"]
+    expected = {"item_id": created["id"], "expected_revision": created["revision"]}
+    preview = (await _call(client, "preview_renewal", **expected))["result"]
+    assert preview["new_expiry_date"].endswith("-12-31")
+    assert preview["actionable_from"].endswith("-12-01")
+    renewed = (await _call(client, "complete", **expected))["result"]
+    assert renewed["expiry_date"] == preview["new_expiry_date"]
+    assert renewed["actionable_from"] == preview["actionable_from"]
+    for command in ("update", "renew", "preview_renewal", "delete", "close", "acknowledge"):
+        response = await _call(client, command, **expected)
+        assert not response["success"] and response["error"]["code"] == "conflict"
+    assert (await _call(client, "get", item_id=created["id"]))["result"]["revision"] == renewed[
+        "revision"
+    ]
+
+
+async def test_notification_status_and_saved_target_only(hass, hass_ws_client):
+    client = await setup(
+        hass, hass_ws_client, options={"notification_service": "notify.send_message"}
+    )
+
+    async def status():
+        return (await _call(client, "settings"))["result"]["capabilities"]["native_status"]
+
+    assert await status() == "unavailable"
+    calls = []
+
+    async def send(call):
+        calls.append(call.data)
+        if len(calls) == 1:
+            raise RuntimeError("sink unavailable")
+
+    hass.services.async_register("notify", "send_message", send)
+    assert await status() == "missing_target"
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, "notification_target": "notify.test"}
+    )
+    assert await status() == "target_unavailable"
+    hass.states.async_set("notify.test", "unavailable")
+    assert await status() == "target_unavailable"
+    hass.states.async_set("notify.test", "unknown")
+    assert await status() == "ready"
+    assert not (await _call(client, "test_notification", target="notify.other"))["success"]
+    assert not calls
+    assert not (await _call(client, "test_notification"))["success"]
+    assert await status() == "failed"
+    assert (await _call(client, "test_notification"))["result"] == {"sent": True}
+    assert await status() == "ready"
+    assert len(calls) == 2 and all(c["entity_id"] == "notify.test" for c in calls)
+
+
+async def test_subscription_contains_only_change_or_renew_id(hass, hass_ws_client):
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+    from custom_components.expiry_tracker.const import RENEWAL_REQUESTED_EVENT, SIGNAL_UPDATED
+
+    client = await setup(hass, hass_ws_client)
+    subscribed = await _call(client, "subscribe")
+    async_dispatcher_send(hass, SIGNAL_UPDATED)
+    assert (await client.receive_json())["event"] == {"type": "changed"}
+    hass.bus.async_fire(RENEWAL_REQUESTED_EVENT, {"item_id": "a", "secret": "no"})
+    assert (await client.receive_json())["event"] == {"type": "renew", "item_id": "a"}
+    await client.send_json_auto_id({"type": "unsubscribe_events", "subscription": subscribed["id"]})
+    assert (await client.receive_json())["success"]
+
+
+async def test_missing_notify_entity_does_not_consume_a_delivery(hass, hass_ws_client):
+    from homeassistant.components.notify import DATA_COMPONENT, NotifyEntity
+    from homeassistant.setup import async_setup_component
+    from homeassistant.util import dt as dt_util
+
+    from custom_components.expiry_tracker.notifications import async_process_notifications
+
+    assert await async_setup_component(hass, "notify", {})
+    assert hass.services.has_service("notify", "send_message")
+    key = str(uuid4())
+    client = await setup(
+        hass,
+        hass_ws_client,
+        options={
+            "notification_service": "notify.send_message",
+            "notification_target": "notify.previous_phone",
+        },
+        records=[item_data(id=key, expiry_date=dt_util.now().date().isoformat())],
+    )
+    manager = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+    await async_process_notifications(hass)
+    assert not manager.get_item(key).last_notifications
+    assert (await _call(client, "settings"))["result"]["capabilities"][
+        "native_status"
+    ] == "target_unavailable"
+    assert not (await _call(client, "test_notification"))["success"]
+
+    delivered = []
+
+    class TestDestination(NotifyEntity):
+        _attr_name = "Previous phone"
+        _attr_unique_id = "expiry-test-phone"
+
+        async def async_send_message(self, message, title=None):
+            delivered.append(message)
+
+    target = TestDestination()
+    await hass.data[DATA_COMPONENT].async_add_entities([target])
+    await hass.async_block_till_done()
+    assert target.entity_id == "notify.previous_phone"
+    await async_process_notifications(hass)
+    await async_process_notifications(hass)
+    assert len(delivered) == 1 and "expires today" in delivered[0]
+    assert set(manager.get_item(key).last_notifications) == {"expiry"}
+
+
+async def test_delivery_health_change_refreshes_an_open_panel(hass, hass_ws_client, monkeypatch):
+    from custom_components.expiry_tracker import reminder_recovery
+    from custom_components.expiry_tracker.helpers import get_entry
+
+    client = await setup(
+        hass,
+        hass_ws_client,
+        options={
+            CONF_NOTIFICATION_SERVICE: "notify.send_message",
+            CONF_NOTIFICATION_TARGET: "notify.destination",
+        },
+    )
+    hass.services.async_register("notify", "send_message", lambda _: None)
+    entry = get_entry(hass)
+    monkeypatch.setattr(
+        reminder_recovery, "async_track_time_interval", lambda _, tick, interval: tick
+    )
+    tick = reminder_recovery.async_setup_reminder_recovery(hass, entry)
+    assert (await _call(client, "subscribe"))["success"]
+    assert (await _call(client, "settings"))["result"]["capabilities"][
+        "native_status"
+    ] == "target_unavailable"
+
+    for state, expected in (("unknown", "ready"), ("unavailable", "target_unavailable")):
+        hass.states.async_set("notify.destination", state)
+        await tick(None)
+        await tick(None)  # No duplicate signal while status stays the same.
+        await hass.async_block_till_done()
+        await client.send_json_auto_id({"type": "expiry_tracker/settings"})
+        assert (await client.receive_json()).get("event") == {"type": "changed"}
+        assert (await client.receive_json())["result"]["capabilities"]["native_status"] == expected

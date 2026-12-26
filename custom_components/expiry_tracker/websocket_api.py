@@ -1,28 +1,52 @@
 """Authenticated WebSocket API for the management panel."""
-# mypy: disable-error-code="attr-defined,dict-item"
 
 from __future__ import annotations
 
 from datetime import date
 from typing import Any
 
-import voluptuous as vol
 from homeassistant.components import websocket_api
-from homeassistant.components.websocket_api import ActiveConnection
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.components.websocket_api.connection import ActiveConnection
+from homeassistant.components.websocket_api.decorators import (
+    async_response,
+    require_admin,
+    websocket_command,
+)
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
+from .calculations import renewal_preview
+from .compat import vol
 from .const import (
-    BUILT_IN_CATEGORIES,
+    CONF_ASSIST_READ,
+    CONF_ASSIST_WRITE,
     CONF_DEFAULT_URGENT_DAYS,
     CONF_DEFAULT_WARNING_THRESHOLDS,
     CONF_USE_REMINDERS,
+    DEFAULT_ASSIST_READ,
+    DEFAULT_ASSIST_WRITE,
     MAX_LIST_LIMIT,
+    RENEWAL_REQUESTED_EVENT,
+    SIGNAL_UPDATED,
 )
 from .helpers import creation_payload, decorate, get_entry, get_manager, local_today
-from .models import ItemNotFoundError, ItemValidationError
+from .llm import authorized
+from .models import ItemNotFoundError, RevisionConflict
+from .notifications import async_test_notification, delivery_status
+from .panel_data import categories, page
 from .reminders import reminders_available
 from .schema import CREATE_FIELDS, UPDATE_FIELDS
 
+_IDENTITY: dict[Any, Any] = {
+    vol.Required("item_id"): str,
+    vol.Optional("expected_revision"): vol.All(int, vol.Range(min=1)),
+}
+_RENEWAL: dict[Any, Any] = {
+    **_IDENTITY,
+    vol.Optional("new_expiry_date"): str,
+    vol.Optional("new_actionable_from"): str,
+}
 _UPDATE_KEYS = {str(key.schema) for key in UPDATE_FIELDS}
 _PANEL_OPTION_KEYS = (
     CONF_DEFAULT_WARNING_THRESHOLDS,
@@ -38,11 +62,25 @@ def _panel_options(hass: HomeAssistant) -> dict[str, Any]:
 
 
 def _send_error(connection: ActiveConnection, msg_id: int, err: Exception) -> None:
-    code = "not_found" if isinstance(err, ItemNotFoundError) else "invalid_format"
-    connection.send_error(msg_id, code, str(err))
+    if isinstance(err, ItemNotFoundError):
+        connection.send_error(msg_id, "not_found", "This item is no longer available.")
+    elif isinstance(err, RevisionConflict):
+        connection.send_error(msg_id, "conflict", str(err))
+    elif isinstance(err, HomeAssistantError):
+        connection.send_error(msg_id, "unavailable", str(err))
+    else:
+        connection.send_error(msg_id, "invalid_format", str(err))
 
 
-@websocket_api.websocket_command(
+def _admin(connection: ActiveConnection) -> bool:
+    return bool(connection.user and connection.user.is_admin)
+
+
+def _date(msg: dict[str, Any], key: str) -> date | None:
+    return date.fromisoformat(msg[key]) if msg.get(key) else None
+
+
+@websocket_command(
     {
         "type": "expiry_tracker/list",
         vol.Optional("search"): str,
@@ -60,59 +98,27 @@ def _send_error(connection: ActiveConnection, msg_id: int, err: Exception) -> No
 )
 @callback
 def websocket_list(hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]) -> None:
-    today = local_today()
-    manager = get_manager(hass)
-    source = (
-        manager.search(msg["search"], limit=None, include_closed=msg["closed"])
-        if msg.get("search")
-        else manager.list_items()
-    )
-    rows = [decorate(item, today) for item in source]
-    rows = [
-        row
-        for row in rows
-        if (msg.get("category") is None or row["category"] == msg["category"])
-        and (msg.get("status") is None or row["status"] == msg["status"])
-        and (not msg["actionable_only"] or row["requires_attention"])
-        and (not msg["important_only"] or row["important"])
-        and (msg.get("enabled") is None or row["enabled"] is msg["enabled"])
-        and row["closed"] is msg["closed"]
-    ]
-    rank = {"expired": 0, "urgent": 1, "actionable": 2, "warning": 3, "valid": 4}
-    keys = {
-        "expiry": lambda row: (row["expiry_date"], row["name"].casefold()),
-        "name": lambda row: (row["name"].casefold(), row["expiry_date"]),
-        "status": lambda row: (rank[row["status"]], row["expiry_date"]),
-        "actionable": lambda row: (row["actionable_date"], row["expiry_date"]),
-    }
-    rows.sort(key=keys[msg["sort"]], reverse=msg["direction"] == "desc")
-    offset, limit = msg["offset"], msg["limit"]
     connection.send_result(
         msg["id"],
-        {
-            "items": rows[offset : offset + limit],
-            "pagination": {
-                "offset": offset,
-                "limit": limit,
-                "total": len(rows),
-                "has_more": offset + limit < len(rows),
-            },
-        },
+        page(get_manager(hass).list_items(), local_today(), msg, admin=_admin(connection)),
     )
 
 
-@websocket_api.websocket_command({"type": "expiry_tracker/get", vol.Required("item_id"): str})
+@websocket_command({"type": "expiry_tracker/get", vol.Required("item_id"): str})
 @callback
 def websocket_get(hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]) -> None:
     try:
-        connection.send_result(msg["id"], decorate(get_manager(hass).get_item(msg["item_id"])))
+        connection.send_result(
+            msg["id"],
+            decorate(get_manager(hass).get_item(msg["item_id"]), private=_admin(connection)),
+        )
     except ItemNotFoundError as err:
         _send_error(connection, msg["id"], err)
 
 
-@websocket_api.websocket_command({"type": "expiry_tracker/create", **CREATE_FIELDS})
-@websocket_api.require_admin
-@websocket_api.async_response
+@websocket_command({"type": "expiry_tracker/create", **CREATE_FIELDS})
+@require_admin
+@async_response
 async def websocket_create(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
@@ -120,24 +126,24 @@ async def websocket_create(
         data = {key: value for key, value in msg.items() if key not in {"id", "type"}}
         item = await get_manager(hass).async_create_item(creation_payload(hass, data))
         connection.send_result(msg["id"], decorate(item))
-    except ItemValidationError as err:
+    except (ValueError, HomeAssistantError) as err:
         _send_error(connection, msg["id"], err)
 
 
-@websocket_api.websocket_command(
-    {"type": "expiry_tracker/update", vol.Required("item_id"): str, **UPDATE_FIELDS}
-)
-@websocket_api.require_admin
-@websocket_api.async_response
+@websocket_command({"type": "expiry_tracker/update", **_IDENTITY, **UPDATE_FIELDS})
+@require_admin
+@async_response
 async def websocket_update(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     try:
         item = await get_manager(hass).async_update_item(
-            msg["item_id"], {key: value for key, value in msg.items() if key in _UPDATE_KEYS}
+            msg["item_id"],
+            {key: value for key, value in msg.items() if key in _UPDATE_KEYS},
+            expected_revision=msg.get("expected_revision"),
         )
         connection.send_result(msg["id"], decorate(item))
-    except (ItemValidationError, ItemNotFoundError) as err:
+    except (ValueError, HomeAssistantError, ItemNotFoundError) as err:
         _send_error(connection, msg["id"], err)
 
 
@@ -146,129 +152,232 @@ async def _workflow(
 ) -> None:
     try:
         manager = get_manager(hass)
+        key = msg["item_id"]
+        revision = msg.get("expected_revision")
         if action == "delete":
-            item = await manager.async_delete_item(msg["item_id"])
-            connection.send_result(msg["id"], {"deleted": True, "item_id": item.id})
-        elif action == "renew":
-            value = (
-                date.fromisoformat(msg["new_expiry_date"]) if msg.get("new_expiry_date") else None
-            )
-            connection.send_result(
-                msg["id"], decorate(await manager.async_renew(msg["item_id"], value))
+            await manager.async_delete_item(key, expected_revision=revision)
+            connection.send_result(msg["id"], {"deleted": True, "item_id": key})
+            return
+        if action in ("renew", "complete"):
+            method = manager.async_renew if action == "renew" else manager.async_complete
+            item = await method(
+                key,
+                _date(msg, "new_expiry_date"),
+                new_actionable_from=_date(msg, "new_actionable_from"),
+                expected_revision=revision,
             )
         elif action == "close":
-            connection.send_result(
-                msg["id"],
-                decorate(await manager.async_close(msg["item_id"], msg.get("reason"))),
-            )
+            item = await manager.async_close(key, msg.get("reason"), expected_revision=revision)
         elif action == "reopen":
-            connection.send_result(msg["id"], decorate(await manager.async_reopen(msg["item_id"])))
+            item = await manager.async_reopen(key, expected_revision=revision)
         else:
-            connection.send_result(
-                msg["id"],
-                decorate(
-                    await manager.async_acknowledge(
-                        msg["item_id"], msg.get("acknowledged", True), msg.get("stage")
-                    )
-                ),
+            item = await manager.async_acknowledge(
+                key, msg.get("acknowledged", True), msg.get("stage"), expected_revision=revision
             )
-    except (ItemNotFoundError, ItemValidationError, ValueError) as err:
+        connection.send_result(msg["id"], decorate(item))
+    except (ItemNotFoundError, HomeAssistantError, ValueError) as err:
         _send_error(connection, msg["id"], err)
 
 
-@websocket_api.websocket_command({"type": "expiry_tracker/delete", vol.Required("item_id"): str})
-@websocket_api.require_admin
-@websocket_api.async_response
+@websocket_command({"type": "expiry_tracker/delete", **_IDENTITY})
+@require_admin
+@async_response
 async def websocket_delete(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     await _workflow(hass, connection, msg, "delete")
 
 
-@websocket_api.websocket_command(
+@websocket_command(
     {
         "type": "expiry_tracker/renew",
-        vol.Required("item_id"): str,
-        vol.Optional("new_expiry_date"): str,
+        **_RENEWAL,
     }
 )
-@websocket_api.require_admin
-@websocket_api.async_response
+@require_admin
+@async_response
 async def websocket_renew(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     await _workflow(hass, connection, msg, "renew")
 
 
-@websocket_api.websocket_command(
+@websocket_command(
     {
         "type": "expiry_tracker/close",
-        vol.Required("item_id"): str,
+        **_IDENTITY,
         vol.Optional("reason"): str,
     }
 )
-@websocket_api.require_admin
-@websocket_api.async_response
+@require_admin
+@async_response
 async def websocket_close(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     await _workflow(hass, connection, msg, "close")
 
 
-@websocket_api.websocket_command({"type": "expiry_tracker/reopen", vol.Required("item_id"): str})
-@websocket_api.require_admin
-@websocket_api.async_response
+@websocket_command({"type": "expiry_tracker/reopen", **_IDENTITY})
+@require_admin
+@async_response
 async def websocket_reopen(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     await _workflow(hass, connection, msg, "reopen")
 
 
-@websocket_api.websocket_command(
+@websocket_command(
     {
         "type": "expiry_tracker/acknowledge",
-        vol.Required("item_id"): str,
+        **_IDENTITY,
         vol.Optional("acknowledged", default=True): bool,
         vol.Optional("stage"): vol.In(["actionable", "urgent", "expiry"]),
     }
 )
-@websocket_api.require_admin
-@websocket_api.async_response
+@require_admin
+@async_response
 async def websocket_acknowledge(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
     await _workflow(hass, connection, msg, "acknowledge")
 
 
-@websocket_api.websocket_command({"type": "expiry_tracker/settings"})
+@websocket_command({"type": "expiry_tracker/complete", **_RENEWAL})
+@require_admin
+@async_response
+async def websocket_complete(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    await _workflow(hass, connection, msg, "complete")
+
+
+@websocket_command({"type": "expiry_tracker/preview_renewal", **_RENEWAL})
+@require_admin
+@callback
+def websocket_preview(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    try:
+        record = get_manager(hass).get_item(msg["item_id"])
+        if msg.get("expected_revision", record.revision) != record.revision:
+            raise RevisionConflict("The item has changed. Reopen it before renewing.")
+        if not record.requires_action:
+            raise ValueError("This item only tracks an expiry")
+        result = renewal_preview(
+            record, local_today(), _date(msg, "new_expiry_date"), _date(msg, "new_actionable_from")
+        )
+        connection.send_result(msg["id"], result)
+    except (ItemNotFoundError, ValueError, HomeAssistantError) as err:
+        _send_error(connection, msg["id"], err)
+
+
+@websocket_command({"type": "expiry_tracker/subscribe"})
+@callback
+def websocket_subscribe(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """No record contents in broadcasts. Refresh only clean views."""
+
+    @callback
+    def changed() -> None:
+        connection.send_event(msg["id"], {"type": "changed"})
+
+    @callback
+    def requested(event: Event[Any]) -> None:
+        if _admin(connection) and (item_id := event.data.get("item_id")):
+            connection.send_event(msg["id"], {"type": "renew", "item_id": item_id})
+
+    unsub = async_dispatcher_connect(hass, SIGNAL_UPDATED, changed)
+    stop = hass.bus.async_listen(RENEWAL_REQUESTED_EVENT, requested)
+
+    @callback
+    def remove() -> None:
+        unsub()
+        stop()
+
+    connection.subscriptions[msg["id"]] = remove
+    connection.send_result(msg["id"])
+
+
+@websocket_command({"type": "expiry_tracker/test_notification"})
+@require_admin
+@async_response
+async def websocket_test(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    try:
+        await async_test_notification(hass)
+        connection.send_result(msg["id"], {"sent": True})
+    except (ValueError, HomeAssistantError) as err:
+        _send_error(connection, msg["id"], err)
+
+
+@websocket_command(
+    {
+        "type": "expiry_tracker/proposal",
+        vol.Required("confirmation_id"): str,
+        vol.Required("action"): vol.In(["review", "approve", "cancel"]),
+    }
+)
+@require_admin
+@async_response
+async def websocket_proposal(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Let the originating admin confirm a specific preview outside the agent."""
+    assert connection.user
+    uid = connection.user.id
+    token = msg["confirmation_id"]
+    runtime = await authorized(hass, uid, write=True)
+    changes = runtime.pending
+    try:
+        if msg["action"] == "review":
+            result = changes.lookup(token, uid).response(token, local_today(), panel=True)
+        elif msg["action"] == "approve":
+            result = await changes.confirm(hass, token, uid)
+        else:
+            changes.cancel(token, uid)
+            result = {"cancelled": True}
+        connection.send_result(msg["id"], result)
+    except (ValueError, ItemNotFoundError, HomeAssistantError) as err:
+        _send_error(connection, msg["id"], err)
+
+
+@websocket_command({"type": "expiry_tracker/settings"})
 @callback
 def websocket_settings(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
+    entry = get_entry(hass)
+    manager = entry.runtime_data
+    read = entry.options.get(CONF_ASSIST_READ, DEFAULT_ASSIST_READ)
     connection.send_result(
         msg["id"],
         {
-            "categories": list(BUILT_IN_CATEGORIES),
+            "today": local_today().isoformat(),
+            "timezone": hass.config.time_zone,
+            "categories": categories(manager.list_items()),
             "options": _panel_options(hass),
-            "is_admin": bool(connection.user and connection.user.is_admin),
+            "is_admin": _admin(connection),
             "capabilities": {
-                "llm_read": True,
-                "llm_mutation": False,
-                "reminders_available": reminders_available(hass),
-                "reminders_active": bool(hass.data.get("expiry_tracker_reminders_active")),
-                "delivery_backend": (
-                    "reminders" if hass.data.get("expiry_tracker_reminders_active") else "native"
+                "llm_read": read,
+                "llm_mutation": bool(
+                    _admin(connection)
+                    and read
+                    and entry.options.get(CONF_ASSIST_WRITE, DEFAULT_ASSIST_WRITE)
                 ),
+                **delivery_status(hass),
+                "storage_error": manager.storage_error,
             },
         },
     )
 
 
-@websocket_api.websocket_command(
+@websocket_command(
     {"type": "expiry_tracker/update_delivery", vol.Required(CONF_USE_REMINDERS): bool}
 )
-@websocket_api.require_admin
-@websocket_api.async_response
+@require_admin
+@async_response
 async def websocket_update_delivery(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
@@ -283,7 +392,7 @@ async def websocket_update_delivery(
     connection.send_result(
         msg["id"],
         {
-            "options": options,
+            "options": _panel_options(hass),
             "updated": True,
         },
     )
@@ -297,6 +406,11 @@ def async_register_websocket_commands(hass: HomeAssistant) -> None:
         websocket_update,
         websocket_delete,
         websocket_renew,
+        websocket_complete,
+        websocket_preview,
+        websocket_subscribe,
+        websocket_test,
+        websocket_proposal,
         websocket_close,
         websocket_reopen,
         websocket_acknowledge,

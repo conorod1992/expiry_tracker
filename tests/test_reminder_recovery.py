@@ -57,8 +57,14 @@ async def test_failed_recovery_keeps_native_fallback_and_can_retry():
 
 
 async def test_active_backend_is_not_reconciled_repeatedly():
+    from unittest.mock import AsyncMock
+
+    from custom_components.expiry_tracker.reminders import local_today
+
     hass, entry, backend, _manager = await _backend()
     hass.data["expiry_tracker_reminders_active"] = True
+    backend.reconciled_on = local_today()
+    backend.async_healthy = AsyncMock(return_value=True)
     calls = 0
 
     async def reconcile_all():
@@ -70,6 +76,10 @@ async def test_active_backend_is_not_reconciled_repeatedly():
 
     assert await async_recover_reminders(hass, entry)
     assert calls == 0
+    backend.async_healthy.assert_awaited_once()
+    backend.async_healthy.return_value = False
+    assert not await async_recover_reminders(hass, entry)
+    assert not hass.data["expiry_tracker_reminders_active"]
 
 
 async def test_missing_backend_retries_normal_setup(monkeypatch):
@@ -126,3 +136,24 @@ async def test_disabled_backend_retries_cleanup_without_reactivating():
     assert await async_recover_reminders(hass, entry)
     assert hass.data["expiry_tracker_reminders_active"] is False
     assert "expiry_tracker_reminders_backend" not in hass.data
+
+
+async def test_late_health_failure_does_not_disable_replacement_backend():
+    from custom_components.expiry_tracker.reminders import local_today
+
+    hass, entry, backend, manager = await _backend()
+    hass.data["expiry_tracker_reminders_active"] = True
+    backend.reconciled_on = local_today()
+    replacement = ReminderBackend(
+        hass, ExpiryTrackerManager(MemoryStorage(), lambda: None), "owner-user"
+    )
+
+    async def obsolete_health_check():
+        await manager.async_stop()
+        hass.data["expiry_tracker_reminders_backend"] = replacement
+        return False
+
+    backend.async_healthy = obsolete_health_check
+    assert not await async_recover_reminders(hass, entry)
+    assert hass.data["expiry_tracker_reminders_backend"] is replacement
+    assert hass.data["expiry_tracker_reminders_active"]

@@ -1,4 +1,5 @@
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -32,3 +33,26 @@ def item_data(**changes: Any) -> dict[str, Any]:
         "category": "Identity/document",
         **changes,
     }
+
+
+def lifecycle_event(adapter, item, *, external=False):
+    """Match the real companion's persisted occurrence and current event identity."""
+    details = {
+        "reminder_id": "reminder",
+        "occurrence_id": "occurrence",
+        "user_id": adapter.owner_user_id,
+    }
+    occurrence = {
+        "id": details["occurrence_id"],
+        "status": "awaiting_acknowledgement" if external else "acknowledged",
+        "external_action_id": "renewed" if external else None,
+    }
+    row = {
+        **adapter._milestones(item)["actionable"],
+        "id": details["reminder_id"],
+        "current_occurrence_id": details["occurrence_id"],
+        "user_id": adapter.owner_user_id,
+        "occurrence_history": [occurrence],
+    }
+    adapter._list = AsyncMock(return_value=[row])
+    return details

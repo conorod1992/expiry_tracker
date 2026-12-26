@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -22,12 +22,35 @@ ACTION_TYPES = {
 }
 
 
+_ATTENTION_STATE_FIELDS = frozenset(
+    {
+        "expiry_date",
+        "requires_action",
+        "actionable_mode",
+        "actionable_offset_value",
+        "actionable_offset_unit",
+        "actionable_from",
+        "urgent_days_before",
+    }
+)
+_NOTIFICATION_STATE_FIELDS = {
+    "warning_thresholds",
+    "notify_actionable",
+    "notify_urgent",
+    "notify_expiry",
+}
+
+
 class ItemValidationError(ValueError):
     """Raised for invalid item input."""
 
 
 class ItemNotFoundError(KeyError):
     """Raised when a stable item ID is unknown."""
+
+
+class RevisionConflict(ItemValidationError):
+    """The client edited a snapshot which is no longer current."""
 
 
 class DuplicateItemIdError(ItemValidationError):
@@ -45,7 +68,7 @@ def _text(value: Any, field: str, *, required: bool = False) -> str | None:
         return None
     if not isinstance(value, str):
         raise ItemValidationError(f"{field} must be a string")
-    result = " ".join(value.split())
+    result = value.strip() if field == "notes" else " ".join(value.split())
     if required and not result:
         raise ItemValidationError(f"{field} must not be empty")
     if len(result) > (120 if field in {"name", "category"} else 4000):
@@ -107,6 +130,7 @@ class ExpiryItem:
     enabled: bool = True
     important: bool = False
     expose_entity: bool = False
+    assist_shared: bool = False
     requires_action: bool = True
     action_type: str = "renew"
     custom_action_label: str | None = None
@@ -133,11 +157,17 @@ class ExpiryItem:
     history: tuple[dict[str, Any], ...] = ()
     created_at: str = ""
     updated_at: str = ""
+    revision: int = 1
+    schedule_revision: int = 1
+    last_completed_at: str | None = None
 
     @classmethod
     def create(cls, data: Mapping[str, Any]) -> ExpiryItem:
         now = utc_now_iso()
-        return cls.from_dict({"id": str(uuid4()), "created_at": now, "updated_at": now, **data})
+        item = cls.from_dict({"id": str(uuid4()), "created_at": now, "updated_at": now, **data})
+        if item.expiry_date == date.max:
+            raise ItemValidationError("Expiry must be before 9999-12-31 to fit an all-day event")
+        return item
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExpiryItem:
@@ -168,7 +198,11 @@ class ExpiryItem:
         unit = data.get("actionable_offset_unit", "days")
         if unit not in {"days", "months"}:
             raise ItemValidationError("actionable_offset_unit must be days or months")
-        actionable_from = _date(data.get("actionable_from"), "actionable_from", optional=True)
+        actionable_from = (
+            _date(data.get("actionable_from"), "actionable_from", optional=True)
+            if mode == "date"
+            else None
+        )
         if mode == "date" and actionable_from is None:
             raise ItemValidationError("actionable_from is required for specific date mode")
         if actionable_from is not None and actionable_from > expiry:
@@ -184,6 +218,7 @@ class ExpiryItem:
             ("enabled", True),
             ("important", False),
             ("expose_entity", False),
+            ("assist_shared", False),
             ("requires_action", True),
             ("notify_actionable", True),
             ("notify_urgent", True),
@@ -253,11 +288,21 @@ class ExpiryItem:
             history=_history(data.get("history")),
             created_at=created,
             updated_at=updated,
+            revision=_positive_int(
+                data.get("revision", 1), "revision", minimum=1, maximum=2**53 - 1
+            ),
+            schedule_revision=_positive_int(
+                data.get("schedule_revision", 1), "schedule_revision", minimum=1, maximum=2**53 - 1
+            ),
+            last_completed_at=_text(data.get("last_completed_at"), "last_completed_at"),
             **bools,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        result = asdict(self)
+        # History and notification maps are projected below. Avoid recursively
+        # copying every history twice, especially on the first write after startup.
+        result = {field.name: getattr(self, field.name) for field in fields(self)}
+        result["last_notifications"] = dict(self.last_notifications or {})
         result["expiry_date"] = self.expiry_date.isoformat()
         result["actionable_from"] = (
             self.actionable_from.isoformat() if self.actionable_from else None
@@ -271,6 +316,10 @@ class ExpiryItem:
         forbidden = {
             "id",
             "created_at",
+            "updated_at",
+            "revision",
+            "schedule_revision",
+            "last_completed_at",
             "history",
             "last_notifications",
             "acknowledged",
@@ -284,4 +333,31 @@ class ExpiryItem:
             raise ItemValidationError(
                 f"fields cannot be updated directly: {', '.join(sorted(forbidden))}"
             )
-        return self.from_dict({**self.to_dict(), **changes, "updated_at": utc_now_iso()})
+        updated = self.from_dict(
+            {
+                **self.to_dict(),
+                **changes,
+                "revision": self.revision + 1,
+                "updated_at": utc_now_iso(),
+            }
+        )
+        if updated.expiry_date == date.max and self.expiry_date != date.max:
+            raise ItemValidationError("Expiry must be before 9999-12-31 to fit an all-day event")
+        # A proposed edit and the committed version must agree on delivery and
+        # attention, including when a date change rearms a dismissed stage.
+        attention_changed = any(
+            getattr(self, field) != getattr(updated, field) for field in _ATTENTION_STATE_FIELDS
+        )
+        notifications_changed = attention_changed or any(
+            getattr(self, field) != getattr(updated, field) for field in _NOTIFICATION_STATE_FIELDS
+        )
+        if notifications_changed or updated.enabled != self.enabled:
+            updated = replace(
+                updated,
+                acknowledged=False if attention_changed else updated.acknowledged,
+                acknowledged_stage=None if attention_changed else updated.acknowledged_stage,
+                acknowledged_at=None if attention_changed else updated.acknowledged_at,
+                last_notifications={} if notifications_changed else updated.last_notifications,
+                schedule_revision=self.schedule_revision + 1,
+            )
+        return updated

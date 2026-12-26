@@ -7,11 +7,11 @@ from datetime import timedelta
 from functools import wraps
 from typing import Any, NoReturn
 
-import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, Unauthorized
 from homeassistant.helpers import config_validation as cv
 
+from .compat import vol
 from .helpers import creation_payload, decorate, get_manager, local_today, parse_date
 from .models import ItemNotFoundError, ItemValidationError
 from .schema import CREATE_FIELDS, UPDATE_FIELDS
@@ -22,6 +22,7 @@ MUTATIONS = (
     "update_item",
     "delete_item",
     "renew_item",
+    "complete_item",
     "close_item",
     "reopen_item",
     "acknowledge_item",
@@ -66,7 +67,21 @@ def _admin_only(hass: HomeAssistant, handler: _ServiceHandler) -> _ServiceHandle
     return wrapped
 
 
-def _query(call: ServiceCall, **fixed: bool) -> dict[str, Any]:
+async def _can_view_private(call: ServiceCall) -> bool:
+    if call.context.user_id is None:
+        return True
+    user = await call.hass.auth.async_get_user(call.context.user_id)
+    return bool(user and user.is_admin)
+
+
+def _query_handler(**fixed: bool) -> _ServiceHandler:
+    async def query(call: ServiceCall) -> dict[str, Any]:
+        return _query(call, private=await _can_view_private(call), **fixed)
+
+    return query
+
+
+def _query(call: ServiceCall, *, private: bool, **fixed: bool) -> dict[str, Any]:
     today = local_today()
     start = parse_date(call.data["start"], "start") if "start" in call.data else None
     end = parse_date(call.data["end"], "end") if "end" in call.data else None
@@ -83,7 +98,10 @@ def _query(call: ServiceCall, **fixed: bool) -> dict[str, Any]:
         limit=call.data.get("limit", 100),
         **fixed,
     )
-    return {"items": [decorate(item, today) for item, _ in rows], "count": len(rows)}
+    return {
+        "items": [decorate(item, today, private=private) for item, _ in rows],
+        "count": len(rows),
+    }
 
 
 async def async_register_services(hass: HomeAssistant) -> None:
@@ -105,7 +123,11 @@ async def async_register_services(hass: HomeAssistant) -> None:
             changes = {key: value for key, value in call.data.items() if key in _UPDATE_KEYS}
             return {
                 "item": decorate(
-                    await get_manager(hass).async_update_item(call.data["item_id"], changes)
+                    await get_manager(hass).async_update_item(
+                        call.data["item_id"],
+                        changes,
+                        expected_revision=call.data.get("expected_revision"),
+                    )
                 )
             }
         except (ItemNotFoundError, ItemValidationError) as err:
@@ -113,9 +135,11 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def delete(call: ServiceCall) -> dict[str, Any]:
         try:
-            item = await get_manager(hass).async_delete_item(call.data["item_id"])
+            item = await get_manager(hass).async_delete_item(
+                call.data["item_id"], expected_revision=call.data.get("expected_revision")
+            )
             return {"deleted": True, "item_id": item.id}
-        except ItemNotFoundError as err:
+        except (ItemNotFoundError, ValueError) as err:
             _error(err)
 
     async def renew(call: ServiceCall) -> dict[str, Any]:
@@ -125,9 +149,23 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 if call.data.get("new_expiry_date")
                 else None
             )
+            opening = (
+                parse_date(call.data["new_actionable_from"], "new_actionable_from")
+                if call.data.get("new_actionable_from")
+                else None
+            )
+            manager = get_manager(hass)
+            complete = (
+                manager.async_complete if call.service == "complete_item" else manager.async_renew
+            )
             return {
                 "item": decorate(
-                    await get_manager(hass).async_renew(call.data["item_id"], new_date)
+                    await complete(
+                        call.data["item_id"],
+                        new_date,
+                        new_actionable_from=opening,
+                        expected_revision=call.data.get("expected_revision"),
+                    )
                 )
             }
         except (ItemNotFoundError, ValueError) as err:
@@ -138,7 +176,9 @@ async def async_register_services(hass: HomeAssistant) -> None:
             return {
                 "item": decorate(
                     await get_manager(hass).async_close(
-                        call.data["item_id"], call.data.get("reason")
+                        call.data["item_id"],
+                        call.data.get("reason"),
+                        expected_revision=call.data.get("expected_revision"),
                     )
                 )
             }
@@ -147,15 +187,25 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
     async def reopen(call: ServiceCall) -> dict[str, Any]:
         try:
-            return {"item": decorate(await get_manager(hass).async_reopen(call.data["item_id"]))}
-        except ItemNotFoundError as err:
+            return {
+                "item": decorate(
+                    await get_manager(hass).async_reopen(
+                        call.data["item_id"], expected_revision=call.data.get("expected_revision")
+                    )
+                )
+            }
+        except (ItemNotFoundError, ValueError) as err:
             _error(err)
 
     async def acknowledge(call: ServiceCall) -> dict[str, Any]:
         try:
             return {
                 "item": decorate(
-                    await get_manager(hass).async_acknowledge(call.data["item_id"], True)
+                    await get_manager(hass).async_acknowledge(
+                        call.data["item_id"],
+                        True,
+                        expected_revision=call.data.get("expected_revision"),
+                    )
                 )
             }
         except (ItemNotFoundError, ValueError) as err:
@@ -165,19 +215,25 @@ async def async_register_services(hass: HomeAssistant) -> None:
         try:
             return {
                 "item": decorate(
-                    await get_manager(hass).async_acknowledge(call.data["item_id"], False)
+                    await get_manager(hass).async_acknowledge(
+                        call.data["item_id"],
+                        False,
+                        expected_revision=call.data.get("expected_revision"),
+                    )
                 )
             }
         except (ItemNotFoundError, ValueError) as err:
             _error(err)
 
     async def search(call: ServiceCall) -> dict[str, Any]:
+        private = await _can_view_private(call)
         rows = get_manager(hass).search(
             call.data["query"],
             limit=call.data["limit"],
             include_closed=call.data["include_closed"],
+            search_aliases=private,
         )
-        return {"items": [decorate(item) for item in rows], "count": len(rows)}
+        return {"items": [decorate(item, private=private) for item in rows], "count": len(rows)}
 
     hass.services.async_register(
         DOMAIN,
@@ -186,7 +242,11 @@ async def async_register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema(CREATE_FIELDS),
         supports_response=SupportsResponse.OPTIONAL,
     )
-    update_schema: dict[Any, Any] = {vol.Required("item_id"): cv.string, **UPDATE_FIELDS}
+    identity: dict[Any, Any] = {
+        vol.Required("item_id"): cv.string,
+        vol.Optional("expected_revision"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+    }
+    update_schema: dict[Any, Any] = {**identity, **UPDATE_FIELDS}
     hass.services.async_register(
         DOMAIN,
         "update_item",
@@ -198,33 +258,38 @@ async def async_register_services(hass: HomeAssistant) -> None:
         DOMAIN,
         "delete_item",
         _admin_only(hass, delete),
-        schema=vol.Schema({vol.Required("item_id"): cv.string}),
+        schema=vol.Schema(identity),
         supports_response=SupportsResponse.OPTIONAL,
     )
-    hass.services.async_register(
-        DOMAIN,
-        "renew_item",
-        _admin_only(hass, renew),
-        schema=vol.Schema(
-            {vol.Required("item_id"): cv.string, vol.Optional("new_expiry_date"): cv.string}
-        ),
-        supports_response=SupportsResponse.OPTIONAL,
-    )
+    for action in ("renew_item", "complete_item"):
+        hass.services.async_register(
+            DOMAIN,
+            action,
+            _admin_only(hass, renew),
+            schema=vol.Schema(
+                {
+                    **identity,
+                    vol.Optional("new_expiry_date"): cv.string,
+                    vol.Optional("new_actionable_from"): cv.string,
+                }
+            ),
+            supports_response=SupportsResponse.OPTIONAL,
+        )
     hass.services.async_register(
         DOMAIN,
         "close_item",
         _admin_only(hass, close),
-        schema=vol.Schema({vol.Required("item_id"): cv.string, vol.Optional("reason"): cv.string}),
+        schema=vol.Schema({**identity, vol.Optional("reason"): cv.string}),
         supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.async_register(
         DOMAIN,
         "reopen_item",
         _admin_only(hass, reopen),
-        schema=vol.Schema({vol.Required("item_id"): cv.string}),
+        schema=vol.Schema(identity),
         supports_response=SupportsResponse.OPTIONAL,
     )
-    acknowledgement_schema = vol.Schema({vol.Required("item_id"): cv.string})
+    acknowledgement_schema = vol.Schema(identity)
     hass.services.async_register(
         DOMAIN,
         "acknowledge_item",
@@ -267,7 +332,7 @@ async def async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(
         DOMAIN,
         "get_upcoming",
-        lambda call: _query(call),
+        _query_handler(),
         schema=vol.Schema(
             {
                 vol.Optional("days", default=180): vol.All(
@@ -281,28 +346,28 @@ async def async_register_services(hass: HomeAssistant) -> None:
     hass.services.async_register(
         DOMAIN,
         "get_actionable",
-        lambda call: _query(call, actionable_only=True),
+        _query_handler(actionable_only=True),
         schema=vol.Schema(common),
         supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
         DOMAIN,
         "get_urgent",
-        lambda call: _query(call, urgent_only=True),
+        _query_handler(urgent_only=True),
         schema=vol.Schema(common),
         supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
         DOMAIN,
         "get_expired",
-        lambda call: _query(call, expired_only=True),
+        _query_handler(expired_only=True),
         schema=vol.Schema(common),
         supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
         DOMAIN,
         "get_between",
-        lambda call: _query(call),
+        _query_handler(),
         schema=vol.Schema(between_schema),
         supports_response=SupportsResponse.ONLY,
     )

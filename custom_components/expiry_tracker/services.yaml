@@ -1,78 +1,455 @@
 create_item:
   name: Create item
-  description: Create a tracked expiry item.
+  description: Start tracking a new expiry.
   fields:
-    name: {required: true, selector: {text: {}}}
-    expiry_date: {required: true, selector: {date: {}}}
-    category: {selector: {text: {}}}
-    requires_action:
-      name: Needs action
-      description: Whether the item should become actionable/urgent and remain outstanding after expiry.
+    name:
+      name: Name
+      description: Short display name.
+      required: true
+      selector: {text: {}}
+    expiry_date:
+      name: Expiry date
+      description: Expiry in the Home Assistant time zone.
+      required: true
+      selector: {date: {}}
+    aliases:
+      name: Aliases
+      description: Alternate names for search, one per entry.
+      selector: {text: {multiple: true}}
+    category:
+      name: Category
+      description: Category. Queries ignore case.
+      selector: {text: {}}
+    notes:
+      name: Notes
+      description: Private notes shown to administrators.
+      selector: {text: {multiline: true}}
+    enabled:
+      name: Enabled
+      description: Include in delivery and normal queries.
       selector: {boolean: {}}
+    important:
+      name: Important
+      description: Mark this as a priority.
+      selector: {boolean: {}}
+    expose_entity:
+      name: Expose entity
+      description: Create a separate sensor for this item.
+      selector: {boolean: {}}
+    assist_shared:
+      name: Assist shared
+      description: Share a limited summary with Assist when enabled in Options.
+      selector: {boolean: {}}
+    requires_action:
+      name: Requires action
+      description: Turn off to track the date only, without action or urgency.
+      selector: {boolean: {}}
+    action_type:
+      name: Action type
+      description: What to do when action is needed.
+      selector: {select: {options: [renew, replace, review, retest, reregister, cancel, check, custom]}}
+    custom_action_label:
+      name: Custom action label
+      description: Required when the action is custom.
+      selector: {text: {}}
+    actionable_mode:
+      name: Actionable mode
+      description: Choose when the action window opens.
+      selector: {select: {options: [immediate, offset, date]}}
+    actionable_offset_value:
+      name: Actionable offset value
+      description: How far before expiry the window opens.
+      selector: {number: {min: 0, max: 36500, step: 1, mode: box}}
+    actionable_offset_unit:
+      name: Actionable offset unit
+      description: Use days or calendar months for the offset.
+      selector: {select: {options: [days, months]}}
+    actionable_from:
+      name: Actionable from
+      description: Opening date when the mode is date.
+      selector: {date: {}}
+    warning_thresholds:
+      name: Warning thresholds
+      description: Days before expiry as a list, for example [30, 7, 1]. Use [] to turn off warnings.
+      selector: {object: {}}
+    urgent_days_before:
+      name: Urgent days before
+      description: Days before expiry when the item becomes urgent.
+      selector: {number: {min: 0, max: 36500, step: 1, mode: box}}
+    notify_actionable:
+      name: Notify actionable
+      description: Notify when the action window opens.
+      selector: {boolean: {}}
+    notify_urgent:
+      name: Notify urgent
+      description: Notify when urgent.
+      selector: {boolean: {}}
+    notify_expiry:
+      name: Notify expiry
+      description: Notify on the expiry date.
+      selector: {boolean: {}}
+    require_acknowledgement:
+      name: Require acknowledgement
+      description: Allow repeating native alerts until dismissed.
+      selector: {boolean: {}}
+    repeat_until_acknowledged:
+      name: Repeat until acknowledged
+      description: Repeat native alerts while attention is required.
+      selector: {boolean: {}}
+    repeat_interval_hours:
+      name: Repeat interval hours
+      description: Hours between native repeats.
+      selector: {number: {min: 1, max: 8760, step: 1, mode: box}}
+    recurrence_months:
+      name: Recurrence months
+      description: Calendar months between renewals. Supply null in YAML to clear.
+      selector: {number: {min: 1, max: 1200, step: 1, mode: box}}
+
 update_item:
   name: Update item
-  description: Update explicit fields on an item using its stable ID.
+  description: Change only the provided fields.
   fields:
-    item_id: {required: true, selector: {text: {}}}
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
+    name:
+      name: Name
+      description: Short display name.
+      selector: {text: {}}
+    expiry_date:
+      name: Expiry date
+      description: Expiry in the Home Assistant time zone.
+      selector: {date: {}}
+    aliases:
+      name: Aliases
+      description: Alternate names for search, one per entry.
+      selector: {text: {multiple: true}}
+    category:
+      name: Category
+      description: Category. Queries ignore case.
+      selector: {text: {}}
+    notes:
+      name: Notes
+      description: Private notes shown to administrators.
+      selector: {text: {multiline: true}}
+    enabled:
+      name: Enabled
+      description: Include in delivery and normal queries.
+      selector: {boolean: {}}
+    important:
+      name: Important
+      description: Mark this as a priority.
+      selector: {boolean: {}}
+    expose_entity:
+      name: Expose entity
+      description: Create a separate sensor for this item.
+      selector: {boolean: {}}
+    assist_shared:
+      name: Assist shared
+      description: Share a limited summary with Assist when enabled in Options.
+      selector: {boolean: {}}
+    requires_action:
+      name: Requires action
+      description: Turn off to track the date only, without action or urgency.
+      selector: {boolean: {}}
+    action_type:
+      name: Action type
+      description: What to do when action is needed.
+      selector: {select: {options: [renew, replace, review, retest, reregister, cancel, check, custom]}}
+    custom_action_label:
+      name: Custom action label
+      description: Required when the action is custom.
+      selector: {text: {}}
+    actionable_mode:
+      name: Actionable mode
+      description: Choose when the action window opens.
+      selector: {select: {options: [immediate, offset, date]}}
+    actionable_offset_value:
+      name: Actionable offset value
+      description: How far before expiry the window opens.
+      selector: {number: {min: 0, max: 36500, step: 1, mode: box}}
+    actionable_offset_unit:
+      name: Actionable offset unit
+      description: Use days or calendar months for the offset.
+      selector: {select: {options: [days, months]}}
+    actionable_from:
+      name: Actionable from
+      description: Opening date when the mode is date.
+      selector: {date: {}}
+    warning_thresholds:
+      name: Warning thresholds
+      description: Days before expiry as a list, for example [30, 7, 1]. Use [] to turn off warnings.
+      selector: {object: {}}
+    urgent_days_before:
+      name: Urgent days before
+      description: Days before expiry when the item becomes urgent.
+      selector: {number: {min: 0, max: 36500, step: 1, mode: box}}
+    notify_actionable:
+      name: Notify actionable
+      description: Notify when the action window opens.
+      selector: {boolean: {}}
+    notify_urgent:
+      name: Notify urgent
+      description: Notify when urgent.
+      selector: {boolean: {}}
+    notify_expiry:
+      name: Notify expiry
+      description: Notify on the expiry date.
+      selector: {boolean: {}}
+    require_acknowledgement:
+      name: Require acknowledgement
+      description: Allow repeating native alerts until dismissed.
+      selector: {boolean: {}}
+    repeat_until_acknowledged:
+      name: Repeat until acknowledged
+      description: Repeat native alerts while attention is required.
+      selector: {boolean: {}}
+    repeat_interval_hours:
+      name: Repeat interval hours
+      description: Hours between native repeats.
+      selector: {number: {min: 1, max: 8760, step: 1, mode: box}}
+    recurrence_months:
+      name: Recurrence months
+      description: Calendar months between renewals. Supply null in YAML to clear.
+      selector: {number: {min: 1, max: 1200, step: 1, mode: box}}
+
 delete_item:
   name: Delete item
-  description: Permanently delete one item by stable ID.
+  description: Permanently remove this item and its history.
   fields:
-    item_id: {required: true, selector: {text: {}}}
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
+
 renew_item:
   name: Renew item
-  description: Retain the previous expiry in history, reset escalation state, and set a new expiry. The date may be omitted only when recurrence is explicitly configured; overdue recurring items advance to the next future expiry.
+  description: Start the next cycle for an item that is not a cancellation.
   fields:
-    item_id: {required: true, selector: {text: {}}}
-    new_expiry_date: {selector: {date: {}}}
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
+    new_expiry_date:
+      name: New expiry date
+      description: Required for a new cycle unless a recurrence is configured.
+      selector: {date: {}}
+    new_actionable_from:
+      name: New actionable from
+      description: Optional new fixed opening date. Omit to keep the previous lead time.
+      selector: {date: {}}
+
+complete_item:
+  name: Complete item
+  description: Record a completed action. Cancellations are archived without a new date.
+  fields:
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
+    new_expiry_date:
+      name: New expiry date
+      description: Required for a new cycle unless a recurrence is configured.
+      selector: {date: {}}
+    new_actionable_from:
+      name: New actionable from
+      description: Optional new fixed opening date. Omit to keep the previous lead time.
+      selector: {date: {}}
+
 close_item:
   name: Close item
-  description: Archive an item without deleting it. Closed items retain their history and stop appearing in active expiry, notification, sensor, and calendar workflows.
+  description: Archive an item and stop tracking without deleting its history.
   fields:
-    item_id: {required: true, selector: {text: {}}}
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
     reason:
       name: Reason
-      description: Optional reason such as no longer needed, not renewing, or replaced.
-      selector: {text: {}}
+      description: Optional reason for archiving.
+      selector: {text: {multiline: true}}
+
 reopen_item:
   name: Reopen item
-  description: Return a closed item to active tracking while preserving its history.
+  description: Return an archived item to tracking.
   fields:
-    item_id: {required: true, selector: {text: {}}}
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
+
 acknowledge_item:
-  name: Dismiss current reminder
-  description: Dismiss the current attention stage without marking the item renewed. Later stages require attention again.
+  name: Acknowledge item
+  description: Dismiss the current attention stage.
   fields:
-    item_id: {required: true, selector: {text: {}}}
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
+
 reset_acknowledgement:
-  name: Resume current reminder
-  description: Clear the current stage dismissal so attention and escalation can resume.
+  name: Reset acknowledgement
+  description: Undo a dismissal for this item.
   fields:
-    item_id: {required: true, selector: {text: {}}}
+    item_id:
+      name: Item id
+      description: Stable ID from the item details or search result.
+      required: true
+      selector: {text: {}}
+    expected_revision:
+      name: Expected revision
+      description: Reject the action if the revision has changed.
+      selector: {number: {min: 1, max: 2147483647, step: 1, mode: box}}
+
 search_items:
   name: Search items
-  description: Search items by name, alias, or category and return structured response data.
+  description: Find matching names, aliases or categories.
   fields:
-    query: {required: true, selector: {text: {}}}
+    query:
+      name: Query
+      description: Search terms.
+      required: true
+      selector: {text: {}}
+    limit:
+      name: Limit
+      description: Maximum number of results to return.
+      selector: {number: {min: 1, max: 500, step: 1, mode: box}}
     include_closed:
-      name: Include archived items
-      description: Also search items that have been closed.
+      name: Include closed
+      description: Include archived items.
       selector: {boolean: {}}
+
 get_upcoming:
-  name: Get upcoming expiries
-  description: Return enabled active expiries inside a day horizon.
-get_actionable:
-  name: Get actionable items
-  description: Return unacknowledged active items whose actionable window has begun.
-get_urgent:
-  name: Get urgent items
-  description: Return urgent active items.
-get_expired:
-  name: Get expired items
-  description: Return expired active items, including passive expiries that do not require action.
-get_between:
-  name: Get items between dates
-  description: Return active expiry dates inside an inclusive range.
+  name: Get upcoming
+  description: List expiries from today through the selected horizon.
   fields:
-    start: {required: true, selector: {date: {}}}
-    end: {required: true, selector: {date: {}}}
+    days:
+      name: Days
+      description: How many days ahead to include. Zero means today only.
+      selector: {number: {min: 0, max: 36500, step: 1, mode: box}}
+    category:
+      name: Category
+      description: Category. Queries ignore case.
+      selector: {text: {}}
+    important_only:
+      name: Important only
+      description: Only include items marked important.
+      selector: {boolean: {}}
+    limit:
+      name: Limit
+      description: Maximum number of results to return.
+      selector: {number: {min: 1, max: 500, step: 1, mode: box}}
+
+get_actionable:
+  name: Get actionable
+  description: Find items that currently require attention.
+  fields:
+    category:
+      name: Category
+      description: Category. Queries ignore case.
+      selector: {text: {}}
+    important_only:
+      name: Important only
+      description: Only include items marked important.
+      selector: {boolean: {}}
+    limit:
+      name: Limit
+      description: Maximum number of results to return.
+      selector: {number: {min: 1, max: 500, step: 1, mode: box}}
+
+get_urgent:
+  name: Get urgent
+  description: Find items currently in urgent status.
+  fields:
+    category:
+      name: Category
+      description: Category. Queries ignore case.
+      selector: {text: {}}
+    important_only:
+      name: Important only
+      description: Only include items marked important.
+      selector: {boolean: {}}
+    limit:
+      name: Limit
+      description: Maximum number of results to return.
+      selector: {number: {min: 1, max: 500, step: 1, mode: box}}
+
+get_expired:
+  name: Get expired
+  description: Find items past their expiry date.
+  fields:
+    category:
+      name: Category
+      description: Category. Queries ignore case.
+      selector: {text: {}}
+    important_only:
+      name: Important only
+      description: Only include items marked important.
+      selector: {boolean: {}}
+    limit:
+      name: Limit
+      description: Maximum number of results to return.
+      selector: {number: {min: 1, max: 500, step: 1, mode: box}}
+
+get_between:
+  name: Get between
+  description: List items expiring within an inclusive local date range.
+  fields:
+    start:
+      name: Start
+      description: First expiry date to include.
+      required: true
+      selector: {date: {}}
+    end:
+      name: End
+      description: Last expiry date to include.
+      required: true
+      selector: {date: {}}
+    category:
+      name: Category
+      description: Category. Queries ignore case.
+      selector: {text: {}}
+    important_only:
+      name: Important only
+      description: Only include items marked important.
+      selector: {boolean: {}}
+    limit:
+      name: Limit
+      description: Maximum number of results to return.
+      selector: {number: {min: 1, max: 500, step: 1, mode: box}}

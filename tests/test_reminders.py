@@ -7,13 +7,17 @@ import pytest
 
 from custom_components.expiry_tracker.const import CONF_USE_REMINDERS
 from custom_components.expiry_tracker.manager import ExpiryTrackerManager
+from custom_components.expiry_tracker.reminder_recovery import async_recover_reminders
 from custom_components.expiry_tracker.reminders import (
+    CLEANUP_ON_READY,
     ReminderBackend,
+    async_cleanup_reminders,
     async_setup_reminders,
     reminders_available,
+    uses_reminders,
 )
 
-from .conftest import MemoryStorage, item_data
+from .conftest import MemoryStorage, item_data, lifecycle_event
 
 
 class Services:
@@ -149,7 +153,12 @@ async def backend(monkeypatch):
 async def test_milestones_have_stable_source_identity_and_do_not_replay_past_warnings(backend):
     adapter, manager = backend
     item = await manager.async_create_item(
-        item_data(expiry_date="2026-09-10", warning_thresholds=[90, 7], actionable_offset_value=5)
+        item_data(
+            expiry_date="2026-09-10",
+            warning_thresholds=[90, 7],
+            actionable_offset_value=5,
+            urgent_days_before=3,
+        )
     )
     milestones = adapter._milestones(item)
     assert "warning_90" not in milestones
@@ -277,6 +286,7 @@ async def test_dismiss_lifecycle_acknowledges_only_matching_stage(backend):
         SimpleNamespace(
             data={
                 "source": "expiry_tracker",
+                **lifecycle_event(adapter, item),
                 "action": "dismissed",
                 "source_id": item.id,
                 "source_event": "actionable",
@@ -314,6 +324,7 @@ async def test_external_renewed_requests_confirmation_without_renewing(backend):
         SimpleNamespace(
             data={
                 "source": "expiry_tracker",
+                **lifecycle_event(adapter, item, external=True),
                 "action": "external_action_selected",
                 "external_action_id": "renewed",
                 "source_id": item.id,
@@ -365,3 +376,254 @@ async def test_reconciliation_does_not_create_duplicates_after_restart(backend):
     await adapter.async_reconcile(item)
     await adapter.async_reconcile(item)
     assert created == len(adapter._milestones(item))
+
+
+async def test_full_snapshot_before_pruning_and_retry(backend):
+    adapter, _ = backend
+    rows = [
+        {
+            "id": str(i),
+            "source": "expiry_tracker",
+            "user_id": "owner-user",
+            "source_id": f"orphan-{i}",
+        }
+        for i in range(501)
+    ]
+    rows.extend(
+        [
+            {**rows[0], "id": "other", "source": "other"},
+            {**rows[0], "id": "otheruser", "user_id": "other"},
+        ]
+    )
+    pages = []
+    first = True
+
+    async def call(service, data, *, response=False):
+        nonlocal first
+        if service == "list":
+            offset = data["offset"]
+            pages.append(offset)
+            return {
+                "total": len(rows),
+                "offset": offset,
+                "reminders": rows[offset : offset + data["limit"]],
+            }
+        assert service == "delete" and pages[:2] == [0, 500]
+        if first:
+            first = False
+            raise RuntimeError("interrupted")
+        rows.remove(next(r for r in rows if r["id"] == data["reminder_id"]))
+
+    adapter._call = call
+    assert await adapter.async_reconcile_all()
+    assert adapter.cleanup_pending
+    assert len(rows) == 3
+    assert await adapter.async_reconcile_all()
+    assert not adapter.needs_recovery
+    assert [r["id"] for r in rows] == ["other", "otheruser"]
+
+
+async def test_incomplete_remote_listing_never_prunes(backend):
+    adapter, _ = backend
+    calls = []
+
+    async def call(service, data, *, response=False):
+        calls.append(service)
+        return {
+            "total": 2,
+            "reminders": [{"id": "1", "source_id": "gone", "source": "expiry_tracker"}]
+            if len(calls) == 1
+            else [],
+        }
+
+    adapter._call = call
+    assert not await adapter.async_reconcile_all()
+    assert calls == ["list", "list"]
+
+
+async def test_isolate_failed_record_clear_partial_and_retry(backend):
+    adapter, manager = backend
+    bad, good = [await manager.async_create_item(item_data(name=name)) for name in ("Bad", "Good")]
+    rows = []
+    fail = True
+
+    async def call(service, data, *, response=False):
+        if service == "list":
+            return {"reminders": rows.copy()}
+        if service == "create":
+            assert data.get("escalation", {}) is not None
+            if fail and data["source_id"] == bad.id and data["source_event"] == "expiry":
+                raise ValueError("Rejected")
+            rows.append({"id": data["source_id"] + data["source_event"], **data})
+        elif service == "delete":
+            rows.remove(next(r for r in rows if r["id"] == data["reminder_id"]))
+        else:
+            pytest.fail(service)
+
+    adapter._call = call
+    assert await adapter.async_reconcile_all()
+    assert adapter.failed_ids == adapter.fallback_ids == {bad.id}
+    assert {row["source_id"] for row in rows} == {good.id}
+    assert len(rows) == len({row["due"] for row in rows}) == 6
+    fail = False
+    assert await adapter.async_reconcile_all()
+    assert not adapter.needs_recovery and not adapter.fallback_ids
+    assert len(rows) == 12
+
+
+async def test_late_events_cannot_dismiss_new_cycle_or_another_user(backend):
+    adapter, manager = backend
+    adapter.hass.data["expiry_tracker_reminders_active"] = True
+    item = await manager.async_create_item(item_data(actionable_mode="immediate"))
+    old = {
+        "id": "old-reminder",
+        "current_occurrence_id": "old-occurrence",
+        "occurrence_history": [{"id": "old-occurrence", "status": "acknowledged"}],
+        **adapter._milestones(item)["actionable"],
+    }
+    await manager.async_renew(item.id, date(2028, 8, 19))
+
+    async def call(*args, **kwargs):
+        return {"reminders": [old]}
+
+    adapter._call = call
+    event = {
+        "source": "expiry_tracker",
+        "source_id": item.id,
+        "source_event": "actionable",
+        "action": "dismissed",
+        "user_id": "owner-user",
+        "reminder_id": "old-reminder",
+        "occurrence_id": "old-occurrence",
+    }
+    await adapter.async_lifecycle(SimpleNamespace(data=event))
+    for override in (
+        {"user_id": "other"},
+        {"reminder_id": None},
+        {"occurrence_id": None},
+        {"source_event": "urgent", "reminder_id": None},
+    ):
+        await adapter.async_lifecycle(SimpleNamespace(data={**event, **override}))
+    assert not manager.get_item(item.id).acknowledged
+
+
+async def test_incomplete_or_uncommitted_reminder_events_do_not_change_items(backend):
+    adapter, manager = backend
+    adapter.hass.data["expiry_tracker_reminders_active"] = True
+    item = await manager.async_create_item(
+        item_data(actionable_mode="immediate", action_type="cancel")
+    )
+    event = {
+        **lifecycle_event(adapter, item, external=True),
+        "source": "expiry_tracker",
+        "source_id": item.id,
+        "source_event": "actionable",
+        "action": "external_action",
+        "external_action_id": "renewed",
+    }
+    for key in ("reminder_id", "occurrence_id", "user_id", "external_action_id"):
+        await adapter.async_lifecycle(SimpleNamespace(data={**event, key: None}))
+        assert manager.get_item(item.id) == item
+    for changes in (
+        {"occurrence_id": "previous"},
+        {"action": "acknowledged"},
+        {"user_id": "other"},
+    ):
+        await adapter.async_lifecycle(SimpleNamespace(data={**event, **changes}))
+        assert manager.get_item(item.id) == item
+    adapter._list.return_value[0]["occurrence_history"][0]["external_action_id"] = None
+    await adapter.async_lifecycle(SimpleNamespace(data=event))
+    assert manager.get_item(item.id) == item
+
+
+async def test_partial_opt_out_holds_only_uncleared_items(backend):
+    adapter, _ = backend
+    hass = adapter.hass
+    hass.data["expiry_tracker_reminders_active"] = True
+    hass.data["expiry_tracker_reminders_backend"] = adapter
+    records = [
+        {"source": "expiry_tracker", "source_id": key, "id": "reminder" + key} for key in ["a", "b"]
+    ]
+    attempts = []
+
+    async def call(service, data, *, response=False):
+        if service == "list":
+            return {"reminders": records.copy()}
+        assert service == "delete"
+        attempts.append(data["reminder_id"])
+        if len(attempts) == 1:
+            raise RuntimeError("interrupted during opt-out")
+        records.remove(next(r for r in records if r["id"] == data["reminder_id"]))
+
+    adapter._call = call
+    assert not await async_cleanup_reminders(hass)
+    assert attempts == ["remindera", "reminderb"]
+    assert adapter.cleanup_pending
+    assert uses_reminders(hass, "a")
+    assert not uses_reminders(hass, "b")
+    assert await async_cleanup_reminders(hass)
+    assert not records and not uses_reminders(hass, "a")
+
+
+async def test_disabled_on_startup_removes_late_companion_only_once(backend):
+    _, manager = backend
+    services = Services(available=False)
+    hass = hass_for(services=services)
+    entry = SimpleNamespace(options={CONF_USE_REMINDERS: False}, runtime_data=manager)
+    hass.config_entries = SimpleNamespace(async_entries=lambda _: [entry])
+    assert await async_setup_reminders(hass, entry, manager) is None
+    assert hass.data[CLEANUP_ON_READY]
+    assert await async_recover_reminders(hass, entry)
+    assert not services.calls
+    services.available = True
+    assert await async_recover_reminders(hass, entry)
+    assert await async_recover_reminders(hass, entry)
+    assert [action for _, action, _, _ in services.calls] == ["list"]
+    assert not hass.data.get(CLEANUP_ON_READY)
+
+
+async def test_failed_edit_preserves_live_remote_occurrence_for_retry(backend):
+    adapter, manager = backend
+    item = await manager.async_create_item(item_data(actionable_mode="immediate"))
+    existing = [{"id": "live", **adapter._milestones(item)["actionable"], "title": "Old title"}]
+    calls = []
+
+    async def call(service, data, *, response=False):
+        calls.append(service)
+        raise RuntimeError("update was rejected")
+
+    adapter._call = call
+    assert not await adapter._try_sync(item, existing)
+    assert calls == ["update"]
+    assert adapter.failed_ids == {item.id}
+    assert not adapter.fallback_ids
+
+
+@pytest.mark.parametrize(
+    "record",
+    [{"source_id": "incomplete"}, {"id": "incomplete"}, {"id": "incomplete", "source_id": ""}],
+)
+async def test_incomplete_owned_identity_never_prunes_or_creates(backend, record):
+    adapter, manager = backend
+    await manager.async_create_item(item_data())
+    calls = []
+
+    async def call(service, data, *, response=False):
+        calls.append(service)
+        return {"reminders": [{"source": "expiry_tracker", **record}]}
+
+    adapter._call = call
+    assert not await adapter.async_reconcile_all()
+    assert calls == ["list"]
+
+
+async def test_cannot_report_successful_cleanup_without_a_remote_id(backend):
+    adapter, _ = backend
+
+    async def call(service, data, *, response=False):
+        assert service == "list"
+        return {"reminders": [{"source": "expiry_tracker", "source_id": "local"}]}
+
+    adapter._call = call
+    assert not await adapter.async_remove_all()
+    assert adapter.pending_delete_ids == {"local"}

@@ -1,206 +1,1002 @@
-import "./expiry-tracker-panel-enhanced.js";
+import { editorView, bindValues, updateConditions, updateDraft } from "./expiry-tracker-editor.js";
 import {
-  addDays,
-  calculateActionDate,
-  formatDate,
-  relativeFutureDate,
-} from "./expiry-tracker-helpers.mjs";
-import { actionInfo } from "./expiry-tracker-workflow-helpers.mjs";
+  header,
+  overviewView,
+  categoryOptions,
+  summaryView,
+  resultView,
+  bulkView,
+  detailView,
+} from "./expiry-tracker-panel.js";
+import { button, deliveryView, esc } from "./expiry-tracker-ui.mjs";
+import { dialogView, renewalSummary } from "./expiry-tracker-dialogs.js";
+import { styles } from "./expiry-tracker-styles.js";
 import {
-  configurationWarnings,
-  nextDealableItem,
-  selectedItems,
-  timelineRows,
-} from "./expiry-tracker-dashboard-helpers.mjs";
+  PAGE_SIZE,
+  FILTERS,
+  listRequest,
+  display,
+  pruneSelection,
+  blankItem,
+  draftFor,
+  thresholds,
+  formValues,
+  changedFields,
+  savePatch,
+  batchTargets,
+  runBatch,
+  waitForDelivery,
+} from "./expiry-tracker-state.mjs";
 
-const Panel = customElements.get("expiry-tracker-panel");
+const errorText = (error) => error?.message || String(error);
+const editable = (item) => item?.requires_action && item.enabled && !item.closed;
+const reversed = { enable: "disable", disable: "enable", close: "reopen" };
 
-if (Panel && !Panel.prototype.__expiryDashboardEnhanced) {
-  const originalRefresh = Panel.prototype.refresh;
-  const originalListView = Panel.prototype.listView;
-  const originalItemCard = Panel.prototype.itemCard;
-  const originalBind = Panel.prototype.bind;
-  const originalAction = Panel.prototype.action;
-  const originalFormActionability = Panel.prototype.formActionability;
-  const originalUpdateFormConditions = Panel.prototype.updateFormConditions;
-
-  Panel.prototype.__expiryDashboardEnhanced = true;
-
-  Panel.prototype.dashboardState = function dashboardState() {
-    if (!this._dashboardState) {
-      this._dashboardState = { mode: "cards", selected: new Set() };
-    }
-    return this._dashboardState;
-  };
-
-  Panel.prototype.refresh = async function refresh() {
-    await originalRefresh.call(this);
-    try {
-      const result = await this.call("list", { closed: true, limit: 500, sort: "expiry" });
-      this.closedItems = result.items || [];
-    } catch {
-      this.closedItems = [];
-    }
-    const visibleIds = new Set(this.items.map((item) => item.id));
-    const state = this.dashboardState();
-    state.selected = new Set([...state.selected].filter((id) => visibleIds.has(id)));
-    this.render();
-  };
-
-  Panel.prototype.summaryView = function summaryView() {
-    const active = this.allItems.filter((item) => item.enabled && !item.closed);
-    const attention = active.filter((item) => item.requires_attention);
-    const urgent = active.filter((item) => item.status === "urgent");
-    const nextExpiry = active
-      .filter((item) => item.days_until_expiry >= 0)
-      .slice()
-      .sort((a, b) => String(a.expiry_date).localeCompare(String(b.expiry_date)))[0] || null;
-    const nextAction = nextDealableItem(active);
-    const attentionNames = attention.slice(0, 3).map((item) => this.esc(item.name)).join(" · ");
-    return `<style>.summary.dashboard-summary{grid-template-columns:minmax(145px,.8fr) 105px minmax(210px,1fr) minmax(210px,1fr)}.summary.dashboard-summary .summary-names{margin-top:4px;line-height:1.35}.dashboard-controls{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 16px;flex-wrap:wrap}.view-switch,.bulk-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.timeline{display:grid;gap:10px;margin:18px 0 28px}.timeline-row{display:grid;grid-template-columns:145px 1fr auto;gap:16px;align-items:center;padding:14px 16px;background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:var(--ha-card-border-radius,12px);cursor:pointer}.timeline-row small,.archive-row small{color:var(--secondary-text-color)}.archive-section{margin-top:32px}.archive-list{display:grid;gap:8px;margin-top:12px}.archive-row{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:12px 14px;border:1px solid var(--divider-color);border-radius:var(--ha-card-border-radius,12px);background:var(--card-background-color)}.select-box{display:flex;align-items:center;padding-right:4px}.select-box input{width:20px;min-height:20px}.configuration-warning{display:flex;gap:8px;align-items:flex-start;margin-top:12px;padding:10px 12px;border-radius:10px;background:color-mix(in srgb,var(--warning-color,#f9a825) 13%,transparent);color:var(--primary-text-color)}@media(max-width:760px){.summary.dashboard-summary{grid-template-columns:1fr 1fr}.timeline-row{grid-template-columns:1fr}.archive-row{align-items:flex-start;flex-direction:column}}</style><section class="summary dashboard-summary" aria-label="Expiry summary"><div><strong>${attention.length}</strong><span>need attention</span>${attentionNames?`<small class="summary-names">${attentionNames}${attention.length>3?` · +${attention.length-3} more`:""}</small>`:""}</div><div><strong>${urgent.length}</strong><span>urgent</span></div><div class="next"><span>Next thing you can deal with</span><strong>${nextAction?this.esc(nextAction.name):"Nothing queued"}</strong><small>${nextAction?(nextAction.actionable?"Ready now":relativeFutureDate(nextAction.actionable_date)):""}</small></div><div class="next"><span>Next expiry</span><strong>${nextExpiry?this.esc(nextExpiry.name):"Nothing upcoming"}</strong><small>${nextExpiry?formatDate(nextExpiry.expiry_date,this.locale,true):""}</small></div></section>`;
-  };
-
-  Panel.prototype.dashboardControls = function dashboardControls() {
-    const state = this.dashboardState();
-    const selected = selectedItems(this.items, state.selected);
-    const admin = this.settings.is_admin;
-    return `<section class="dashboard-controls"><div class="view-switch"><button class="button ${state.mode==="cards"?"primary":"secondary"} small" data-action="view-cards"><ha-icon icon="mdi:view-grid-outline"></ha-icon>Cards</button><button class="button ${state.mode==="timeline"?"primary":"secondary"} small" data-action="view-timeline"><ha-icon icon="mdi:timeline-clock-outline"></ha-icon>Timeline</button></div>${admin?`<div class="bulk-actions"><span>${selected.length?`${selected.length} selected`:"Bulk actions"}</span><button class="button secondary small" data-action="select-visible">${selected.length===this.items.length&&this.items.length?"Clear selection":"Select visible"}</button>${selected.length?`<button class="button secondary small" data-action="bulk-enable">Enable</button><button class="button secondary small" data-action="bulk-disable">Disable</button><button class="button secondary small" data-action="bulk-close">Archive</button>`:""}</div>`:""}</section>`;
-  };
-
-  Panel.prototype.timelineView = function timelineView() {
-    const rows = timelineRows(this.items);
-    if (!rows.length) return this.emptyFilteredView();
-    return `<main class="timeline">${rows.map((item)=>`<article class="timeline-row" tabindex="0" data-open="${item.id}"><div><strong>${formatDate(item.expiry_date,this.locale,true)}</strong><br><small>${item.days_until_expiry<0?"Expired":`${item.days_until_expiry} days remaining`}</small></div><div><strong>${this.esc(item.name)}</strong><br><small>${this.esc(item.category)} · ${actionInfo(item).label}</small></div><span class="status status-${item.status}"><span class="status-dot"></span>${item.status}</span></article>`).join("")}</main>`;
-  };
-
-  Panel.prototype.archiveView = function archiveView() {
-    const rows = this.closedItems || [];
-    if (!rows.length) return "";
-    return `<details class="archive-section"><summary><strong>Archived items</strong> <span class="count">${rows.length}</span></summary><p class="help">Archived items keep their history but no longer take part in reminders, sensors, calendar or active expiry views.</p><div class="archive-list">${rows.map((item)=>`<div class="archive-row"><div><strong>${this.esc(item.name)}</strong><br><small>Expired ${formatDate(item.expiry_date,this.locale,true)}${item.closed_reason?` · ${this.esc(item.closed_reason)}`:""}</small></div>${this.settings.is_admin?`<button class="button secondary small" data-reopen-id="${item.id}"><ha-icon icon="mdi:archive-arrow-up-outline"></ha-icon>Reopen</button>`:""}</div>`).join("")}</div></details>`;
-  };
-
-  Panel.prototype.listView = function listView() {
-    const state = this.dashboardState();
-    if (state.mode === "timeline") {
-      return `${this.summaryView()}${this.filtersView()}${this.dashboardControls()}${this.timelineView()}${this.archiveView()}`;
-    }
-    const base = originalListView.call(this);
-    const summaryEnd = base.indexOf("</section>") + 10;
-    if (summaryEnd > 9) {
-      return `${base.slice(0,summaryEnd)}${this.dashboardControls()}${base.slice(summaryEnd)}${this.archiveView()}`;
-    }
-    return `${this.dashboardControls()}${base}${this.archiveView()}`;
-  };
-
-  Panel.prototype.itemCard = function itemCard(item, quickActions) {
-    let html = originalItemCard.call(this, item, quickActions);
-    if (!this.settings.is_admin) return html;
-    const checked = this.dashboardState().selected.has(item.id) ? "checked" : "";
-    html = html.replace(
-      '<div class="item-icon">',
-      `<label class="select-box" aria-label="Select ${this.esc(item.name)}"><input type="checkbox" data-select-item="${item.id}" ${checked}></label><div class="item-icon">`,
-    );
-    return html;
-  };
-
-  Panel.prototype.formActionability = function formActionability(item) {
-    return `${originalFormActionability.call(this,item)}<div id="configuration-warnings" aria-live="polite"></div>`;
-  };
-
-  Panel.prototype.updateConfigurationWarnings = function updateConfigurationWarnings() {
-    const form = this.shadowRoot.querySelector("#item-form");
-    const target = this.shadowRoot.querySelector("#configuration-warnings");
-    if (!form || !target) return;
-    const data = new FormData(form);
-    const expiryDate = data.get("expiry_date");
-    const actionableDate = calculateActionDate(
-      expiryDate,
-      data.get("actionable_mode"),
-      data.get("actionable_offset_value"),
-      data.get("actionable_offset_unit"),
-      data.get("actionable_from"),
-    );
-    const urgentDays = Number(data.get("urgent_days_before"));
-    const urgentDate = expiryDate && Number.isFinite(urgentDays) ? addDays(expiryDate, -urgentDays) : null;
-    const warnings = configurationWarnings({ expiryDate, actionableDate: actionableDate === "anytime" ? null : actionableDate, urgentDate });
-    target.innerHTML = warnings.map((warning)=>`<div class="configuration-warning"><ha-icon icon="mdi:alert-outline"></ha-icon><span>${this.esc(warning)}</span></div>`).join("");
-  };
-
-  Panel.prototype.updateFormConditions = function updateFormConditions() {
-    originalUpdateFormConditions.call(this);
-    this.updateConfigurationWarnings();
-  };
-
-  Panel.prototype.runBulk = async function runBulk(action) {
-    const state = this.dashboardState();
-    const rows = selectedItems(this.items, state.selected);
-    if (!rows.length) return;
-    const succeeded = [];
-    const failed = [];
-    for (const item of rows) {
-      try {
-        if (action === "close") {
-          await this.call("close", { item_id: item.id, reason: "Archived in bulk" });
-        } else {
-          await this.call("update", { item_id: item.id, enabled: action === "enable" });
-        }
-        succeeded.push(item);
-      } catch (error) {
-        failed.push({ item, error });
+class ExpiryTrackerPanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.$ = (selector) => this.shadowRoot.querySelector(selector);
+    this.call = this.call.bind(this);
+    this.filters = { ...FILTERS };
+    this.mode = "cards";
+    this.view = "list";
+    this.offset = 0;
+    this.selected = new Set();
+    this.collapsed = new Set();
+    this.sequence = 0;
+    this.previewSequence = 0;
+    this.visible = [];
+    this.items = [];
+    this.busy = false;
+    this.dirty = false;
+    this.stale = true;
+    this.shadowRoot.innerHTML = `<style>${styles}</style><div class="scroll"><main>
+      <div id="heading"></div><div id="notice" role="alert" hidden></div>
+      <div id="pending" hidden></div><div id="undo" role="status" hidden></div>
+      <div id="screen"><div class="empty" role="status">Loading expiries…</div></div>
+      </main></div><div id="toasts" role="status" aria-live="polite"></div><div id="dialogs"></div>`;
+    this.shadowRoot.addEventListener("click", (event) => this.handleClick(event));
+    this.shadowRoot.addEventListener("input", (event) => this.input(event));
+    this.shadowRoot.addEventListener("change", (event) => this.change(event));
+    this.shadowRoot.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (event.target.id === "item-form") this.perform(() => this.save());
+      if (event.target.id === "modal-form") this.perform(() => this.confirm());
+    });
+    this.onFocus = () => {
+      if (!document.hidden && this.settings && !this.busy && !this.modal && this.view !== "form")
+        this.refreshClean();
+    };
+    this.onExit = (event) => {
+      if (this.dirty) {
+        event.preventDefault();
+        event.returnValue = true;
       }
+    };
+  }
+
+  set hass(value) {
+    this._hass = value;
+    this.updateMenu();
+    if (this.isConnected) this.start();
+  }
+
+  set narrow(value) {
+    this._narrow = value;
+    this.updateMenu();
+  }
+
+  get locale() {
+    return this._hass?.locale?.language || navigator.language;
+  }
+  get admin() {
+    return Boolean(this.settings?.is_admin);
+  }
+
+  connectedCallback() {
+    window.addEventListener("focus", this.onFocus);
+    window.addEventListener("beforeunload", this.onExit);
+    document.addEventListener("visibilitychange", this.onFocus);
+    this.start();
+  }
+
+  disconnectedCallback() {
+    window.removeEventListener("focus", this.onFocus);
+    window.removeEventListener("beforeunload", this.onExit);
+    document.removeEventListener("visibilitychange", this.onFocus);
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    this.started = false;
+    this.sequence++;
+    clearTimeout(this.timer);
+    clearTimeout(this.changeTimer);
+    clearTimeout(this.toastTimer);
+    clearInterval(this.dayTimer);
+  }
+
+  updateMenu() {
+    const menu = this.$("ha-menu-button");
+    if (menu) {
+      menu.hass = this._hass;
+      menu.narrow = this._narrow ?? matchMedia("(max-width: 870px)").matches;
     }
-    state.selected = new Set(failed.map(({ item }) => item.id));
-    await this.refresh();
-    if (!failed.length) {
-      state.selected.clear();
-      this.showToast(`${succeeded.length} item${succeeded.length===1?"":"s"} updated`);
+  }
+
+  async start() {
+    if (!this._hass || this.started) return;
+    this.started = true;
+    const connection = this._hass.connection;
+    if (connection?.subscribeMessage) {
+      connection
+        .subscribeMessage((event) => this.onUpdate(event), { type: "expiry_tracker/subscribe" })
+        .then((unsubscribe) => {
+          if (!this.isConnected) unsubscribe();
+          else this.unsubscribe = unsubscribe;
+        })
+        .catch(() => this.notice("Live updates are unavailable. Refresh to see changes.", true));
+    }
+    this.dayTimer = setInterval(() => {
+      if (!this.settings || document.hidden) return;
+      const parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: this.settings.timezone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(new Date());
+      const value = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+      if (`${value.year}-${value.month}-${value.day}` !== this.settings.today)
+        this.onUpdate({ type: "changed" });
+    }, 60000);
+    try {
+      this.settings = await this.call("settings");
+      if (!this.isConnected || this.dirty) return;
+      await this.showList();
+      const url = new URL(location.href);
+      const renew = url.searchParams.get("renew"),
+        token = url.searchParams.get("proposal");
+      if (renew || token) {
+        url.searchParams.delete("renew");
+        url.searchParams.delete("proposal");
+        history.replaceState(history.state, "", url);
+        if (!this.admin) return this.notice("An administrator is required for this request.");
+        if (token) await this.reviewProposal(token);
+        else await this.itemAction("renew", renew);
+      }
+    } catch (error) {
+      this.notice(errorText(error), true);
+    }
+  }
+
+  async call(command, args = {}) {
+    let timer;
+    try {
+      return await Promise.race([
+        this._hass.callWS({ type: `expiry_tracker/${command}`, ...args }),
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error("Home Assistant did not respond. Check the latest item before retrying."),
+              ),
+            20000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  setScreen(html) {
+    this.sequence++;
+    clearTimeout(this.timer);
+    this.$("#screen").innerHTML = html;
+    this.$("#heading").innerHTML = header(this.admin, this.view === "list");
+    this.$(".scroll").scrollTop = 0;
+    this.updateMenu();
+    this.notice("");
+  }
+
+  notice(message, retry = false) {
+    const node = this.$("#notice");
+    node.hidden = !message;
+    node.innerHTML = message
+      ? `<span>${esc(message)}</span>${retry ? button("retry", "Retry", "", "secondary") : ""}`
+      : "";
+  }
+
+  toast(message) {
+    const node = this.$("#toasts");
+    node.textContent = message;
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      node.textContent = "";
+    }, 4000);
+  }
+
+  onUpdate(event) {
+    if (event.type === "renew") {
+      if (!this.admin) return;
+      if (this.modal || this.view === "form" || this.busy) {
+        this.requestedId = event.item_id;
+        const node = this.$("#pending");
+        node.hidden = false;
+        node.innerHTML = `Renewal requested. ${button("requested", "Review renewal", "", "secondary")}`;
+      } else {
+        this.itemAction("renew", event.item_id).catch((err) => this.notice(errorText(err)));
+      }
       return;
     }
-    const names = failed.slice(0, 3).map(({ item }) => item.name).join(", ");
-    const extra = failed.length > 3 ? ` and ${failed.length - 3} more` : "";
-    this.error = `${succeeded.length} of ${rows.length} item${rows.length===1?"":"s"} updated. ${failed.length} could not be updated: ${names}${extra}.`;
-    this.render();
-    if (succeeded.length) {
-      this.showToast(`${succeeded.length} item${succeeded.length===1?"":"s"} updated; failed items remain selected`);
+    if (!this.settings || this.busy || this.modal) {
+      this.pendingRefresh = true;
+      return;
     }
-  };
-
-  Panel.prototype.action = async function action(name) {
-    const state = this.dashboardState();
-    if (name === "view-cards") { state.mode = "cards"; return this.render(); }
-    if (name === "view-timeline") { state.mode = "timeline"; return this.render(); }
-    if (name === "select-visible") {
-      if (state.selected.size === this.items.length && this.items.length) state.selected.clear();
-      else state.selected = new Set(this.items.map((item) => item.id));
-      return this.render();
+    if (this.view === "form") {
+      this.checkDraft();
+      return;
     }
-    if (name === "bulk-enable") return this.runBulk("enable");
-    if (name === "bulk-disable") return this.runBulk("disable");
-    if (name === "bulk-close") return this.runBulk("close");
-    return originalAction.call(this, name);
-  };
+    clearTimeout(this.changeTimer);
+    this.changeTimer = setTimeout(() => this.refreshClean(), 150);
+  }
 
-  Panel.prototype.bind = function bind() {
-    originalBind.call(this);
-    this.shadowRoot.querySelectorAll("[data-select-item]").forEach((element) => {
-      element.addEventListener("click", (event) => event.stopPropagation());
-      element.addEventListener("change", () => {
-        const state = this.dashboardState();
-        if (element.checked) state.selected.add(element.dataset.selectItem);
-        else state.selected.delete(element.dataset.selectItem);
-        this.render();
-      });
+  async checkDraft() {
+    const form = this.$("#item-form");
+    if (!this.base || !form) return;
+    try {
+      const current = await this.call("get", { item_id: this.base.id });
+      if (form.isConnected && current.revision !== this.base?.revision) {
+        const node = form.querySelector(".editor-banner");
+        node.hidden = false;
+        node.textContent =
+          "This item changed in another session. Your draft is here. Saving will check for conflicts.";
+      }
+    } catch (err) {
+      if (form.isConnected) this.formError(err);
+    }
+  }
+
+  async refreshClean() {
+    if (this.modal || this.busy || this.view === "form") return;
+    try {
+      if (this.view === "detail") {
+        const item = await this.getLatest(this.current.id);
+        if (item) this.showDetail(item, true);
+      } else if (this.view === "list") {
+        await this.refresh(true);
+      }
+    } catch (err) {
+      if (err.code === "not_found") await this.showList();
+      this.notice(errorText(err), true);
+    }
+  }
+
+  async showList(focusId) {
+    this.view = "list";
+    this.dirty = false;
+    this.base = null;
+    this.draft = null;
+    this.selected.clear();
+    this.setScreen(overviewView(this.settings, this.filters, this.mode));
+    this.$("[data-filter=search]").value = this.filters.search;
+    this.setFiltersOpen(Boolean(this.filterExpanded));
+    await this.refresh(true);
+    if (focusId && this.view === "list") {
+      this.$(`[data-open="${CSS.escape(focusId)}"].title-button`)?.focus();
+    }
+  }
+
+  setFiltersOpen(open) {
+    this.filterExpanded = open;
+    this.$("#filters").hidden = !open;
+    this.$('[data-action="filters"]').setAttribute("aria-expanded", String(open));
+  }
+
+  markStale() {
+    this.stale = true;
+    this.sequence++;
+    const results = this.$("#results");
+    if (!results) return;
+    results.inert = true;
+    results.setAttribute("aria-busy", "true");
+    this.$("#bulk").innerHTML = "";
+    this.$("#results-count").textContent = "Updating…";
+  }
+
+  async refresh(settingsToo = false) {
+    if (this.view !== "list") return;
+    clearTimeout(this.timer);
+    this.markStale();
+    const seq = this.sequence;
+    const request = listRequest(this.filters, this.mode, this.offset);
+    try {
+      const [data, settings] = await Promise.all([
+        this.call("list", request),
+        settingsToo ? this.call("settings") : Promise.resolve(this.settings),
+      ]);
+      if (seq !== this.sequence || !this.isConnected) return;
+      this.settings = settings;
+      this.settings.today = data.today;
+      if (this.offset && this.offset >= data.pagination.total) {
+        this.offset = Math.max(0, Math.floor((data.pagination.total - 1) / PAGE_SIZE) * PAGE_SIZE);
+        return this.refresh();
+      }
+      this.items = data.items;
+      this.summary = data.summary;
+      this.pagination = data.pagination;
+      this.stale = false;
+      this.$("#summary").innerHTML = summaryView(data.summary, this.locale, this.datesExpanded);
+      if (settingsToo) {
+        const delivery = this.$("#delivery");
+        const opened = delivery.querySelector("details")?.open;
+        delivery.innerHTML = deliveryView(settings);
+        if (opened !== undefined && delivery.querySelector("details"))
+          delivery.querySelector("details").open = opened;
+        this.$("[data-filter=category]").innerHTML = categoryOptions(settings, this.filters);
+      }
+      this.renderRows();
+    } catch (err) {
+      if (seq === this.sequence) {
+        this.$("#results-count").textContent = "Could not load results";
+        this.$("#results").setAttribute("aria-busy", "false");
+        this.notice(errorText(err), true);
+      }
+    }
+  }
+
+  get filtered() {
+    return Object.keys(FILTERS).some((k) => k !== "sort" && this.filters[k] !== FILTERS[k]);
+  }
+
+  renderRows() {
+    if (this.stale || this.view !== "list") return;
+    const model = display(this.items, this.mode, this.collapsed);
+    this.visible = model.visible;
+    this.selected = pruneSelection(this.visible, this.selected);
+    const results = this.$("#results");
+    const focus = this.shadowRoot.activeElement;
+    const key = results.contains(focus)
+      ? ["group", "open", "selectItem", "itemId"].find((n) => focus.dataset[n])
+      : null;
+    const data = key && focus.dataset[key],
+      action = focus?.dataset?.itemAction;
+    results.innerHTML = resultView({
+      model,
+      collapsed: this.collapsed,
+      pagination: this.pagination,
+      settings: this.settings,
+      summary: this.summary,
+      mode: this.mode,
+      locale: this.locale,
+      selected: this.selected,
+      filtered: this.filtered,
     });
-    this.shadowRoot.querySelectorAll("[data-reopen-id]").forEach((element) => {
-      element.addEventListener("click", async () => {
-        try {
-          await this.call("reopen", { item_id: element.dataset.reopenId });
-          await this.refresh();
-          this.showToast("Item reopened");
-        } catch (error) {
-          this.handleError(error);
+    results.inert = false;
+    results.setAttribute("aria-busy", "false");
+    if (key)
+      [...results.querySelectorAll("button,input")]
+        .find((el) => el.dataset[key] === data && el.dataset.itemAction === action)
+        ?.focus({ preventScroll: true });
+    const { total, offset } = this.pagination;
+    this.$("#results-count").textContent =
+      (total ? `${offset + 1}–${offset + this.items.length} of ` : "") +
+      `${total} ${this.mode === "archive" ? "archived " : ""}item${total === 1 ? "" : "s"}`;
+    for (const btn of this.shadowRoot.querySelectorAll(".modes button")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.action === "view-" + this.mode));
+    }
+    for (const [key, fixed] of [["enabled", "true"], ["sort", "expiry"]]) {
+      const field = this.$(`[data-filter="${key}"]`);
+      field.disabled = this.mode === "timeline";
+      field.value = field.disabled ? fixed : this.filters[key];
+    }
+    this.$("[data-filter=actionable]").disabled = this.mode === "archive";
+    this.$("[data-action=filters]").classList.toggle("on", this.filtered);
+    this.renderBulk();
+  }
+
+  renderBulk() {
+    const bulk = this.$("#bulk");
+    if (!bulk || this.stale) return;
+    const focused = this.shadowRoot.activeElement;
+    const action = bulk.contains(focused) ? focused.dataset.action : null;
+    bulk.innerHTML = bulkView(this.selected.size, this.visible, this.admin, this.mode);
+    if (action) bulk.querySelector(`[data-action="${action}"]`)?.focus({ preventScroll: true });
+  }
+
+  filterChanged(delay = 0) {
+    this.offset = 0;
+    this.selected.clear();
+    this.collapsed.clear();
+    this.markStale();
+    clearTimeout(this.timer);
+    if (!delay) return this.refresh();
+    this.timer = setTimeout(() => this.refresh(), delay);
+  }
+
+  async getLatest(id) {
+    const seq = ++this.sequence;
+    const item = await this.call("get", { item_id: id });
+    return seq === this.sequence && this.isConnected ? item : null;
+  }
+
+  showDetail(item, keepPosition = false) {
+    const scroll = this.$(".scroll").scrollTop;
+    const action = keepPosition ? this.shadowRoot.activeElement?.dataset?.action : null;
+    this.view = "detail";
+    this.current = item;
+    this.dirty = false;
+    this.draft = null;
+    this.base = null;
+    this.setScreen(detailView(item, this.settings, this.locale));
+    if (keepPosition) this.$(".scroll").scrollTop = scroll;
+    this.$(action ? `[data-action="${action}"]` : "[data-action=back]")?.focus({
+      preventScroll: true,
+    });
+  }
+
+  edit(item = null, duplicating = false, existingDraft = null) {
+    this.view = "form";
+    this.dirty = Boolean(existingDraft);
+    this.base = duplicating ? null : item;
+    const defaults = blankItem(this.settings.options);
+    const values = duplicating
+      ? {
+          ...item,
+          name: (item.name + " (copy)").slice(0, 120),
+          assist_shared: false,
+          expose_entity: false,
         }
-      });
+      : item || defaults;
+    this.draft = existingDraft || draftFor(values);
+    this.setScreen(editorView(this.settings, Boolean(this.base)));
+    const form = this.$("#item-form");
+    bindValues(form, this.draft);
+    updateConditions(form, this.draft, this.locale);
+    form.querySelector("[name=name]").focus({ preventScroll: true });
+  }
+
+  formError(error) {
+    const form = this.$("#item-form");
+    if (!form) return;
+    const node = form.querySelector(".inline-error");
+    node.hidden = false;
+    node.textContent = errorText(error);
+    if (error.latest || error.code === "conflict") {
+      node.insertAdjacentHTML(
+        "beforeend",
+        button("review-latest", "Review latest", "", "secondary"),
+      );
+    }
+    if (error.code === "not_found")
+      node.insertAdjacentHTML(
+        "beforeend",
+        button("save-copy", "Keep as new item", "", "secondary"),
+      );
+    if (error.field) {
+      const field = form.querySelector(`[name="${CSS.escape(error.field)}"]`);
+      field?.setAttribute("aria-invalid", "true");
+      field?.focus();
+    }
+  }
+
+  async save() {
+    const patch = formValues(this.draft, this.base, !this.settings.capabilities.reminders_active);
+    const form = this.$("#item-form");
+    form.inert = true;
+    try {
+      const item = this.base
+        ? await savePatch(this.call, this.base, changedFields(this.base, patch))
+        : await this.call("create", patch);
+      this.showDetail(item);
+      this.toast("Item saved");
+    } finally {
+      form.inert = false;
+    }
+  }
+
+  async reviewLatest() {
+    const latest = await this.call("get", { item_id: this.base.id });
+    const banner = this.$(".editor-banner");
+    const changes = changedFields(
+      this.base,
+      formValues(this.draft, this.base, !this.settings.capabilities.reminders_active),
+    );
+    const affected = Object.keys(changes)
+      .map(
+        (key) =>
+          `<dt>${esc(key.replaceAll("_", " "))}</dt><dd>${esc(latest[key] ?? "None")} → ${esc(changes[key] ?? "None")}</dd>`,
+      )
+      .join("");
+    this.reviewed = { latest, changes };
+    banner.hidden = false;
+    banner.innerHTML = `<strong>${esc(latest.name)} · ${latest.closed ? "Archived" : "Expires " + esc(latest.expiry_date)}</strong>
+      <p>Current values → your proposed changes</p><dl>${affected}</dl>
+      ${latest.closed ? "This item was archived. Reopen it before editing." : button("rebase", "Apply draft to latest version", "", "secondary")}
+      ${button("reload-item", "Discard draft and load latest", "", "quiet")}`;
+    banner.scrollIntoView({ block: "start" });
+  }
+
+  input(event) {
+    const field = event.target;
+    if (field.dataset.filter === "search") {
+      this.filters.search = field.value;
+      this.filterChanged(220);
+    } else if (field.form?.id === "item-form" && field.name) {
+      this.dirty = true;
+      this.reviewed = null;
+      updateDraft(this.draft, field);
+      field.removeAttribute("aria-invalid");
+      this.$(".editor-banner").hidden = true;
+      field.form.querySelector(".inline-error").hidden = true;
+      updateConditions(field.form, this.draft, this.locale);
+    } else if (field.form?.id === "modal-form" && field.name.startsWith("new_")) {
+      this.preview(false);
+    }
+  }
+
+  change(event) {
+    const field = event.target;
+    const key = field.dataset.filter;
+    if (key && key !== "search") {
+      this.filters[key] = field.type === "checkbox" ? field.checked : field.value;
+      if (key === "category") field.innerHTML = categoryOptions(this.settings, this.filters);
+      this.filterChanged();
+    } else if (field.dataset.selectItem && !this.stale) {
+      const id = field.dataset.selectItem;
+      if (!this.visible.some((item) => item.id === id)) return;
+      if (field.checked) this.selected.add(id);
+      else this.selected.delete(id);
+      field.closest("article").classList.toggle("selected", field.checked);
+      this.renderBulk();
+    } else if (field.hasAttribute("data-use-reminders")) {
+      this.perform(() => this.toggleReminders(field));
+    } else if (field.form?.id === "item-form" && field.name) {
+      updateDraft(this.draft, field);
+      updateConditions(field.form, this.draft, this.locale);
+    }
+  }
+
+  handleClick(event) {
+    const target = event.target.closest("button");
+    if (!target || target.type === "submit" || target.disabled || this.busy) return;
+    const { action, open, group, preset, itemAction, itemId } = target.dataset;
+    if (group) {
+      if (this.collapsed.has(group)) this.collapsed.delete(group);
+      else this.collapsed.add(group);
+      this.renderRows();
+    } else if (preset !== undefined) {
+      try {
+        const days = new Set(thresholds(this.draft.warning_thresholds));
+        if (days.has(Number(preset))) days.delete(Number(preset));
+        else days.add(Number(preset));
+        const input = this.$("[name=warning_thresholds]");
+        input.value = [...days].sort((a, b) => b - a).join(", ");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      } catch (error) {
+        this.formError(error);
+      }
+    } else if (open || itemAction) {
+      if (!this.stale) this.perform(() => this.itemAction(itemAction || "open", open || itemId));
+    } else if (action) {
+      this.perform(() => this.action(action));
+    }
+  }
+
+  async perform(work) {
+    if (this.busy) return;
+    this.busy = true;
+    const oldScreen = this.$("#screen");
+    oldScreen.setAttribute("aria-busy", "true");
+    this.notice("");
+    try {
+      await work();
+    } catch (error) {
+      if (this.modal) this.dialogError(error);
+      else if (this.view === "form") this.formError(error);
+      else {
+        if (["conflict", "not_found"].includes(error.code)) await this.showList();
+        this.notice(errorText(error), true);
+      }
+    } finally {
+      this.busy = false;
+      oldScreen.removeAttribute("aria-busy");
+      if (this.pendingRefresh && !this.modal) {
+        this.pendingRefresh = false;
+        this.onUpdate({ type: "changed" });
+      }
+    }
+  }
+
+  async itemAction(action, id) {
+    if (this.modal || this.view === "form") return;
+    const item = await this.getLatest(id);
+    if (!item) return;
+    if (action === "open") return this.showDetail(item);
+    if (!this.admin) return;
+    if (action === "reopen") return this.reopen(item);
+    if (!editable(item))
+      throw new Error("This item has no active action. Check its tracking settings.");
+    if (action === "ack") {
+      const shown = this.view === "detail" ? this.current : this.items.find((row) => row.id === id);
+      if (
+        !item.attention_stage ||
+        item.attention_stage !== shown?.attention_stage ||
+        item.acknowledged !== shown?.acknowledged
+      ) {
+        this.showDetail(item);
+        return this.notice(
+          "The reminder stage changed. Review the current item before dismissing.",
+        );
+      }
+    }
+    this.openDialog({ type: action, item });
+  }
+
+  async action(name) {
+    switch (name) {
+      case "retry":
+        this.settings = await this.call("settings");
+        return this.showList();
+      case "back":
+        if (this.view === "form") {
+          if (this.dirty) return this.openDialog({ type: "discard" });
+          return this.leaveEditor();
+        }
+        return this.showList(this.current?.id);
+      case "clear-filters":
+      case "attention":
+      case "urgent":
+        this.filters = {
+          ...FILTERS,
+          actionable: name === "attention",
+          status: name === "urgent" ? "urgent" : "",
+          enabled: name === "clear-filters" ? "" : "true",
+        };
+        this.offset = 0;
+        this.collapsed.clear();
+        if (name !== "clear-filters") {
+          this.mode = "cards";
+          this.filterExpanded = true;
+        }
+        return this.showList();
+      case "dates":
+        this.datesExpanded = !this.datesExpanded;
+        this.$("[data-action=dates]").setAttribute("aria-expanded", String(this.datesExpanded));
+        return;
+      case "filters":
+        return this.setFiltersOpen(!this.filterExpanded);
+      case "view-cards":
+      case "view-timeline":
+      case "view-archive":
+        this.mode = name.slice(5);
+        if (this.mode === "archive") this.filters.actionable = false;
+        this.$("[data-filter=actionable]").checked = this.filters.actionable;
+        return this.filterChanged();
+      case "previous":
+      case "next":
+        if (this.stale) return;
+        this.offset =
+          name === "next" ? this.pagination.next_offset : Math.max(0, this.offset - PAGE_SIZE);
+        this.selected.clear();
+        this.collapsed.clear();
+        await this.refresh();
+        this.$(".scroll").scrollTop = 0;
+        this.$("#results .title-button")?.focus({ preventScroll: true });
+        return;
+      case "copy-id":
+        try {
+          await navigator.clipboard.writeText(this.current.id);
+          this.toast("Item ID copied");
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(this.$(".copy-id code"));
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          this.toast("ID selected. Use your device’s Copy command.");
+        }
+        return;
+    }
+    if (!this.admin) return;
+    switch (name) {
+      case "add":
+        this.returnTo = null;
+        return this.edit();
+      case "edit":
+      case "duplicate": {
+        const latest = await this.getLatest(this.current.id);
+        if (!latest) return;
+        this.returnTo = latest.id;
+        return this.edit(latest, name === "duplicate");
+      }
+      case "review-latest":
+        return this.reviewLatest();
+      case "rebase": {
+        if (!this.reviewed) return;
+        const { latest, changes } = this.reviewed;
+        this.reviewed = null;
+        this.edit(latest, false, draftFor({ ...latest, ...changes }));
+        return this.toast("Review the updated draft before saving");
+      }
+      case "reload-item":
+        return this.showDetail(await this.call("get", { item_id: this.base.id }));
+      case "save-copy":
+        this.returnTo = null;
+        return this.edit(null, false, {
+          ...this.draft,
+          assist_shared: false,
+          expose_entity: false,
+        });
+      case "requested":
+        if (this.view === "form")
+          return this.notice("Save or discard this draft before reviewing the requested renewal.");
+        this.$("#pending").hidden = true;
+        return this.itemAction("renew", this.requestedId);
+      case "renew":
+      case "ack":
+        return this.itemAction(name, this.current.id);
+      case "delete":
+      case "close":
+        return this.openDialog({ type: name, item: this.current });
+      case "toggle": {
+        const item = this.current;
+        const updated = await this.call("update", {
+          item_id: item.id,
+          expected_revision: item.revision,
+          enabled: !item.enabled,
+        });
+        this.showDetail(updated, true);
+        return this.toast(updated.enabled ? "Tracking enabled" : "Tracking disabled");
+      }
+      case "reopen":
+        return this.reopen(this.current);
+      case "close-modal": {
+        if (this.modal.type !== "proposal") return this.closeDialog();
+        const token = this.modal.proposal.confirmation_id;
+        try {
+          await this.call("proposal", { action: "cancel", confirmation_id: token });
+          this.toast("Assist request declined");
+        } catch (error) {
+          this.notice("Could not verify cancellation. " + errorText(error));
+        } finally {
+          this.closeDialog();
+        }
+        return;
+      }
+      case "select-visible":
+        if (this.stale) return;
+        this.selected =
+          this.selected.size === this.visible.length
+            ? new Set()
+            : new Set(this.visible.map((row) => row.id));
+        this.renderRows();
+        return;
+      case "bulk-close":
+      case "bulk-enable":
+      case "bulk-disable": {
+        if (this.stale) return;
+        const operation = name.slice(5);
+        const items = batchTargets(this.visible, this.selected, operation);
+        if (!items.length) return this.toast("Those items already have this setting");
+        return this.openDialog({ type: "bulk", operation, items });
+      }
+      case "undo":
+        return this.applyBatch(this.undo.items, this.undo.operation, true);
+      case "dismiss-undo":
+        return this.clearUndo();
+      case "test-delivery":
+        try {
+          await this.call("test_notification");
+          this.toast("Test notification sent to the configured destination");
+        } finally {
+          await this.refresh(true);
+        }
+        return;
+    }
+  }
+
+  async leaveEditor() {
+    this.dirty = false;
+    if (this.returnTo) {
+      try {
+        const item = await this.call("get", { item_id: this.returnTo });
+        return this.showDetail(item);
+      } catch (err) {
+        if (err.code !== "not_found") throw err;
+      }
+    }
+    return this.showList();
+  }
+
+  async toggleReminders(field) {
+    const requested = field.checked;
+    field.disabled = true;
+    this.toast(requested ? "Switching to Reminders…" : "Switching to built-in notifications…");
+    try {
+      await this.call("update_delivery", { use_reminders: requested });
+      this.settings = await waitForDelivery(this.call, requested);
+      this.toast("Delivery settings updated");
+    } catch (err) {
+      field.checked = !requested;
+      throw err;
+    } finally {
+      field.disabled = false;
+      await this.refresh(true);
+    }
+  }
+
+  async reopen(item) {
+    const updated = await this.call("reopen", {
+      item_id: item.id,
+      expected_revision: item.revision,
     });
-  };
+    if (this.view === "detail") this.showDetail(updated);
+    else await this.refresh();
+    this.toast("Item reopened");
+  }
+
+  clearUndo() {
+    this.undo = null;
+    this.$("#undo").hidden = true;
+  }
+
+  async applyBatch(items, operation, undoing = false) {
+    this.clearUndo();
+    const { succeeded, failed } = await runBatch(this.call, items, operation);
+    this.closeDialog();
+    this.selected = new Set(failed.map(({ item }) => item.id));
+    if (this.view === "list") await this.refresh();
+    const result = `${succeeded.length} of ${items.length} items ${undoing ? "restored" : "updated"}.`;
+    if (failed.length) {
+      const failures = failed.map(({ item, error }) => `${item.name} — ${errorText(error)}`);
+      this.notice(`${result} ${failed.length} failed. ${failures.join(" · ")}`);
+    }
+    if (succeeded.length && !undoing) {
+      this.undo = { items: succeeded, operation: reversed[operation] };
+      const undo = this.$("#undo");
+      undo.innerHTML = `<span>${result}</span>${button("undo", "Undo", "undo", "secondary")}${button("dismiss-undo", "Dismiss", "", "quiet")}`;
+      undo.hidden = false;
+    } else if (!failed.length) this.toast(result);
+  }
+
+  async reviewProposal(token) {
+    const proposal = await this.call("proposal", { action: "review", confirmation_id: token });
+    this.openDialog({ type: "proposal", proposal });
+  }
+
+  openDialog(modal) {
+    if (this.modal) return;
+    this.modal = modal;
+    this.$("#dialogs").innerHTML = dialogView(modal, this.locale);
+    const dialog = this.$("dialog");
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      this.perform(() => this.action("close-modal"));
+    });
+    dialog.showModal();
+    if (modal.type === "renew" && modal.item.action_type !== "cancel") {
+      this.$("[name=new_expiry_date]").focus();
+      if (modal.item.recurrence_months) this.preview(true);
+    }
+  }
+
+  closeDialog() {
+    this.previewSequence++;
+    this.$("dialog")?.close();
+    this.modal = null;
+    this.$("#dialogs").innerHTML = "";
+  }
+
+  dialogError(error) {
+    const node = this.$("dialog .inline-error");
+    if (!node) return;
+    node.hidden = false;
+    node.textContent = errorText(error);
+  }
+
+  async preview(suggest) {
+    const seq = ++this.previewSequence;
+    const modal = this.modal;
+    const item = modal.item;
+    const form = this.$("#modal-form");
+    const submit = form.querySelector("[type=submit]");
+    const preview = form.querySelector("[data-renew-preview]");
+    const historical = form.querySelector("[data-historical]");
+    const input = form.querySelector("[name=new_expiry_date]");
+    const opening = form.querySelector("[name=new_actionable_from]")?.value;
+    submit.disabled = true;
+    form.querySelector(".inline-error").hidden = true;
+    historical.hidden = true;
+    form.querySelector("[name=historical]").checked = false;
+    modal.preview = null;
+    if (!suggest && !input.value) {
+      preview.textContent = "Choose a new expiry date.";
+      return;
+    }
+    preview.textContent = "Checking the next cycle…";
+    try {
+      const args = { item_id: item.id, expected_revision: item.revision };
+      if (!suggest) args.new_expiry_date = input.value;
+      if (opening) args.new_actionable_from = opening;
+      const result = await this.call("preview_renewal", args);
+      if (seq !== this.previewSequence) return;
+      if (suggest) input.value = result.new_expiry_date;
+      preview.textContent = renewalSummary(item, result, this.locale);
+      historical.hidden = !result.historical;
+      modal.preview = result;
+      submit.disabled = false;
+    } catch (err) {
+      if (seq !== this.previewSequence) return;
+      preview.textContent = "";
+      this.dialogError(err);
+    }
+  }
+
+  async confirm() {
+    const modal = this.modal;
+    if (!modal) return;
+    if (modal.type === "discard") {
+      this.closeDialog();
+      return this.leaveEditor();
+    }
+    if (modal.type === "bulk") {
+      const ids = new Set(
+        batchTargets(this.visible, this.selected, modal.operation).map((i) => i.id),
+      );
+      if (this.stale || modal.items.some((i) => !ids.has(i.id)))
+        throw new Error("The visible items changed. Review the selection again.");
+      return this.applyBatch(modal.items, modal.operation);
+    }
+    if (modal.type === "proposal") {
+      const result = await this.call("proposal", {
+        action: "approve",
+        confirmation_id: modal.proposal.confirmation_id,
+      });
+      this.closeDialog();
+      await this.showList(result.item?.id);
+      return this.toast(result.deleted ? "Item removed" : "Assist change saved");
+    }
+    const { item, type } = modal;
+    const args = { item_id: item.id, expected_revision: item.revision };
+    const form = this.$("#modal-form");
+    if (type === "renew" && item.action_type !== "cancel") {
+      if (
+        !modal.preview ||
+        modal.preview.new_expiry_date !== form.querySelector("[name=new_expiry_date]").value
+      )
+        throw new Error("Wait for a valid date preview.");
+      if (modal.preview.historical && !form.querySelector("[name=historical]").checked)
+        throw new Error("Please confirm that you intend to record a historical date.");
+      args.new_expiry_date = modal.preview.new_expiry_date;
+      if (modal.preview.actionable_from) args.new_actionable_from = modal.preview.actionable_from;
+    }
+    if (type === "ack")
+      Object.assign(args, { acknowledged: !item.acknowledged, stage: item.attention_stage });
+    if (type === "close") args.reason = form.querySelector("[name=reason]").value;
+    const command = { renew: "complete", ack: "acknowledge", delete: "delete", close: "close" }[
+      type
+    ];
+    try {
+      const updated = await this.call(command, args);
+      this.closeDialog();
+      if (type === "delete" || updated.closed) await this.showList();
+      else if (this.view === "list") await this.refresh();
+      else this.showDetail(updated);
+      this.toast(
+        type === "delete" ? "Item deleted" : updated.closed ? "Item archived" : "Item updated",
+      );
+    } catch (err) {
+      if (err.code === "conflict" || err.code === "not_found" || type === "ack") {
+        this.closeDialog();
+        await this.showList(item.id);
+        this.notice("The item or its stage may have changed. " + errorText(err));
+        return;
+      }
+      throw err;
+    }
+  }
+}
+
+if (!customElements.get("expiry-tracker-panel")) {
+  customElements.define("expiry-tracker-panel", ExpiryTrackerPanel);
 }
