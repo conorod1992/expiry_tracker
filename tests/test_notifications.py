@@ -299,3 +299,32 @@ async def test_checkpoint_batch_count_and_retry(due):
     await async_process_notifications(hass)
     assert len(hass.services.calls) == 100
     assert storage.save_count - saves == 4
+
+
+async def test_reset_after_delivery_rearms_only_the_dismissed_stage(due):
+    hass, manager, _ = due
+    item = await manager.async_create_item(item_data(expiry_date="2026-08-27"))
+    await manager.async_record_notification(item.id, "actionable", "2026-08-01T10:00:00Z")
+    await async_process_notifications(hass)
+    assert len(hass.services.calls) == 1
+    await manager.async_acknowledge(item.id)
+    await async_process_notifications(hass)
+    reset = await manager.async_acknowledge(item.id, False)
+    assert set(reset.last_notifications) == {"actionable"}
+    await async_process_notifications(hass)
+    await async_process_notifications(hass)
+    assert len(hass.services.calls) == 2
+
+
+async def test_idle_sweep_does_not_clear_a_failure(due):
+    hass, manager, _ = due
+    item = await manager.async_create_item(item_data(expiry_date="2026-08-27"))
+    hass.services.fail_first = True
+    await async_process_notifications(hass)
+    assert manager.delivery_error
+    await manager.async_acknowledge(item.id)
+    await async_process_notifications(hass)
+    assert manager.delivery_error
+    await manager.async_acknowledge(item.id, False)
+    await async_process_notifications(hass)
+    assert not manager.delivery_error

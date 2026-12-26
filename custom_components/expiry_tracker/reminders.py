@@ -36,6 +36,7 @@ _COMPLETED_LABELS = {
 _MAX_EXTERNAL_ACTION_LABEL = 64
 _ACTIVE_DATA_KEY = "expiry_tracker_reminders_active"
 _BACKEND_DATA_KEY = "expiry_tracker_reminders_backend"
+CLEANUP_ON_READY = "expiry_tracker_cleanup_on_ready"
 
 
 def _completion_label(item: ExpiryItem) -> str:
@@ -68,10 +69,17 @@ def reminders_available(hass: HomeAssistant) -> bool:
 
 def uses_reminders(hass: HomeAssistant, item_id: str) -> bool:
     """A failed row may fall back only after any partial remote work is gone."""
-    if not hass.data.get(_ACTIVE_DATA_KEY) or not reminders_available(hass):
-        return False
     backend = hass.data.get(_BACKEND_DATA_KEY)
-    return not isinstance(backend, ReminderBackend) or item_id not in backend.fallback_ids
+    if not hass.data.get(_ACTIVE_DATA_KEY):
+        # A partial opt-out can leave a live remote reminder for only some items.
+        return (
+            isinstance(backend, ReminderBackend)
+            and item_id in backend.pending_delete_ids
+            and reminders_available(hass)
+        )
+    return reminders_available(hass) and (
+        not isinstance(backend, ReminderBackend) or item_id not in backend.fallback_ids
+    )
 
 
 async def _owner_user_id(hass: HomeAssistant) -> str | None:
@@ -101,6 +109,7 @@ class ReminderBackend:
         self.failed_ids: set[str] = set()
         self.fallback_ids: set[str] = set()
         self.cleanup_pending = False
+        self.pending_delete_ids: set[str] = set()
         self.reconciled_on: date | None = None
 
     def _milestones(self, item: ExpiryItem) -> dict[str, dict[str, Any]]:
@@ -231,9 +240,11 @@ class ReminderBackend:
                 raise ValueError("Invalid Reminders record")
             if health:
                 return []
+            if len(page) == args["limit"] and "total" not in result:
+                raise ValueError("A full Reminders page needs a total")
             size = result.get("total", len(page))
             if (
-                not isinstance(size, int)
+                type(size) is not int
                 or (total is not None and size != total)
                 or result.get("offset", len(rows)) != len(rows)
                 or len(rows) + len(page) > size
@@ -247,13 +258,19 @@ class ReminderBackend:
         ids = [self._id(row) for row in rows if self._id(row)]
         if len(set(ids)) != len(ids):
             raise ValueError("Overlapping Reminders pages")
-        return [
+        owned = [
             r
             for r in rows
             if r.get("source") == REMINDERS_SOURCE
             and r.get("user_id", self.owner_user_id) == self.owner_user_id
             and (item_id is None or r.get("source_id") == item_id)
         ]
+        if any(
+            not self._id(row) or not isinstance(row.get("source_id"), str) or not row["source_id"]
+            for row in owned
+        ):
+            raise ValueError("Incomplete identity on an owned reminder")
+        return owned
 
     async def async_healthy(self) -> bool:
         """Service registration outlives the companion's runtime."""
@@ -356,6 +373,11 @@ class ReminderBackend:
         except Exception:
             self.failed_ids.add(item.id)
             _LOGGER.warning("Could not reconcile Expiry Tracker item %s", item.id, exc_info=True)
+            # Keep established schedules and snoozes intact on a transient update
+            # failure. Only roll back a partial first creation for native fallback.
+            if existing:
+                self.fallback_ids.discard(item.id)
+                return False
             # Never run two delivery channels for a partially-created item.
             try:
                 for row in await self._list(item.id):
@@ -398,17 +420,29 @@ class ReminderBackend:
             return False
         async with self._lock:
             try:
-                for row in await self._list():
-                    await self._delete(row)
-                return True
+                rows = await self._list()
             except Exception:
-                _LOGGER.warning("Could not remove all Expiry Tracker reminders", exc_info=True)
+                _LOGGER.warning(
+                    "Could not list Expiry Tracker reminders for removal", exc_info=True
+                )
                 return False
+            self.pending_delete_ids = {row["source_id"] for row in rows}
+            failed: set[str] = set()
+            for row in rows:
+                try:
+                    await self._delete(row)
+                except Exception:
+                    failed.add(row["source_id"])
+                    _LOGGER.warning("Could not remove an Expiry Tracker reminder", exc_info=True)
+            self.pending_delete_ids = failed
+            return not failed
 
     async def async_changed(self, action: str, item: ExpiryItem | None) -> None:
         if item is None:
             return
         async with self._lock:
+            if not self.manager.active:
+                return
             if action == "delete":
                 if not await self.async_removed(item):
                     self.cleanup_pending = True
@@ -435,13 +469,19 @@ class ReminderBackend:
                 if isinstance(row.get("source_id"), str):
                     groups.setdefault(row["source_id"], []).append(row)
             # Setup invokes this only after a complete, validated local load.
+            if not self.manager.active:
+                return False
             items = self.manager.list_items()
             self.failed_ids.intersection_update(i.id for i in items)
             self.fallback_ids.intersection_update(i.id for i in items)
             for item in items:
+                if not self.manager.active:
+                    return False
                 await self._try_sync(item, groups.pop(item.id, []))
             self.cleanup_pending = False
             for orphaned in groups.values():
+                if not self.manager.active:
+                    return False
                 for row in orphaned:
                     try:
                         await self._delete(row)
@@ -576,15 +616,16 @@ async def async_setup_reminders(
 ) -> CALLBACK_TYPE | None:
     """Enable the adapter only after its owner and public service contract are verified."""
     hass.data[_ACTIVE_DATA_KEY] = False
+    hass.data.pop(CLEANUP_ON_READY, None)
     previous_backend = hass.data.get(_BACKEND_DATA_KEY)
     if not entry.options.get(CONF_USE_REMINDERS, False):
         if isinstance(previous_backend, ReminderBackend):
             await async_cleanup_reminders(hass)
             return None
-        if not reminders_available(hass):
-            return None
-        owner_user_id = await _owner_user_id(hass)
+        owner_user_id = await _owner_user_id(hass) if reminders_available(hass) else None
         if owner_user_id is None:
+            # At startup the companion may register later than Expiry Tracker.
+            hass.data[CLEANUP_ON_READY] = True
             return None
         cleanup_backend = ReminderBackend(hass, manager, owner_user_id)
         hass.data[_BACKEND_DATA_KEY] = cleanup_backend

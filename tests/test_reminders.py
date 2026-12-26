@@ -7,10 +7,14 @@ import pytest
 
 from custom_components.expiry_tracker.const import CONF_USE_REMINDERS
 from custom_components.expiry_tracker.manager import ExpiryTrackerManager
+from custom_components.expiry_tracker.reminder_recovery import async_recover_reminders
 from custom_components.expiry_tracker.reminders import (
+    CLEANUP_ON_READY,
     ReminderBackend,
+    async_cleanup_reminders,
     async_setup_reminders,
     reminders_available,
+    uses_reminders,
 )
 
 from .conftest import MemoryStorage, item_data
@@ -495,3 +499,84 @@ async def test_late_events_cannot_dismiss_new_cycle_or_another_user(backend):
     ):
         await adapter.async_lifecycle(SimpleNamespace(data={**event, **override}))
     assert not manager.get_item(item.id).acknowledged
+
+
+async def test_partial_opt_out_holds_only_uncleared_items(backend):
+    adapter, _ = backend
+    hass = adapter.hass
+    hass.data["expiry_tracker_reminders_active"] = True
+    hass.data["expiry_tracker_reminders_backend"] = adapter
+    records = [
+        {"source": "expiry_tracker", "source_id": key, "id": "reminder" + key} for key in ["a", "b"]
+    ]
+    attempts = []
+
+    async def call(service, data, *, response=False):
+        if service == "list":
+            return {"reminders": records.copy()}
+        assert service == "delete"
+        attempts.append(data["reminder_id"])
+        if len(attempts) == 1:
+            raise RuntimeError("interrupted during opt-out")
+        records.remove(next(r for r in records if r["id"] == data["reminder_id"]))
+
+    adapter._call = call
+    assert not await async_cleanup_reminders(hass)
+    assert attempts == ["remindera", "reminderb"]
+    assert adapter.cleanup_pending
+    assert uses_reminders(hass, "a")
+    assert not uses_reminders(hass, "b")
+    assert await async_cleanup_reminders(hass)
+    assert not records and not uses_reminders(hass, "a")
+
+
+async def test_disabled_on_startup_removes_late_companion_only_once(backend):
+    _, manager = backend
+    services = Services(available=False)
+    hass = hass_for(services=services)
+    entry = SimpleNamespace(options={CONF_USE_REMINDERS: False}, runtime_data=manager)
+    hass.config_entries = SimpleNamespace(async_entries=lambda _: [entry])
+    assert await async_setup_reminders(hass, entry, manager) is None
+    assert hass.data[CLEANUP_ON_READY]
+    assert await async_recover_reminders(hass, entry)
+    assert not services.calls
+    services.available = True
+    assert await async_recover_reminders(hass, entry)
+    assert await async_recover_reminders(hass, entry)
+    assert [action for _, action, _, _ in services.calls] == ["list"]
+    assert not hass.data.get(CLEANUP_ON_READY)
+
+
+async def test_failed_edit_preserves_live_remote_occurrence_for_retry(backend):
+    adapter, manager = backend
+    item = await manager.async_create_item(item_data(actionable_mode="immediate"))
+    existing = [{"id": "live", **adapter._milestones(item)["actionable"], "title": "Old title"}]
+    calls = []
+
+    async def call(service, data, *, response=False):
+        calls.append(service)
+        raise RuntimeError("update was rejected")
+
+    adapter._call = call
+    assert not await adapter._try_sync(item, existing)
+    assert calls == ["update"]
+    assert adapter.failed_ids == {item.id}
+    assert not adapter.fallback_ids
+
+
+@pytest.mark.parametrize(
+    "record",
+    [{"source_id": "incomplete"}, {"id": "incomplete"}, {"id": "incomplete", "source_id": ""}],
+)
+async def test_incomplete_owned_identity_never_prunes_or_creates(backend, record):
+    adapter, manager = backend
+    await manager.async_create_item(item_data())
+    calls = []
+
+    async def call(service, data, *, response=False):
+        calls.append(service)
+        return {"reminders": [{"source": "expiry_tracker", **record}]}
+
+    adapter._call = call
+    assert not await adapter.async_reconcile_all()
+    assert calls == ["list"]

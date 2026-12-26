@@ -69,6 +69,12 @@ class ExpiryTrackerManager:
         self.storage_error = False
         self._change_listener: Callable[[str, ExpiryItem | None], Awaitable[None]] | None = None
 
+    def set_delivery_error(self, failed: bool) -> None:
+        """Publish status changes even when there were no successful deliveries."""
+        if self.active and self.delivery_error != failed:
+            self.delivery_error = failed
+            self._notify()
+
     def set_change_listener(
         self, listener: Callable[[str, ExpiryItem | None], Awaitable[None]] | None
     ) -> None:
@@ -285,10 +291,21 @@ class ExpiryTrackerManager:
                 "at": now,
                 "stage": selected_stage.value if selected_stage else old.acknowledged_stage,
             }
+            receipts = dict(old.last_notifications or {})
+            if not acknowledged and old.acknowledged and old.acknowledged_stage:
+                # An explicit reset should rearm this stage even after its first alert.
+                # Keep receipts for all other stages in the same renewal cycle.
+                receipts.pop(old.acknowledged_stage, None)
+                if (
+                    old.acknowledged_stage
+                    == calculate_state(old, self._local_date(None)).attention_stage
+                ):
+                    receipts.pop("attention_repeat", None)
             item = await self._replace_workflow(
                 old,
                 {
                     **old.to_dict(),
+                    "last_notifications": receipts,
                     "acknowledged": acknowledged,
                     "schedule_revision": old.schedule_revision + 1,
                     "acknowledged_stage": acknowledged_stage,

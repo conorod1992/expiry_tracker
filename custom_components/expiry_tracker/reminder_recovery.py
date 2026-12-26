@@ -11,9 +11,11 @@ from homeassistant.helpers.event import async_track_time_interval
 from .const import CONF_USE_REMINDERS
 from .helpers import get_manager
 from .reminders import (
+    CLEANUP_ON_READY,
     ReminderBackend,
     async_cleanup_reminders,
     async_setup_reminders,
+    reminders_available,
 )
 
 _ACTIVE_DATA_KEY = "expiry_tracker_reminders_active"
@@ -29,6 +31,9 @@ async def async_recover_reminders(hass: HomeAssistant, entry: Any) -> bool:
     if not use_reminders:
         if not isinstance(backend, ReminderBackend):
             hass.data[_ACTIVE_DATA_KEY] = False
+            if hass.data.get(CLEANUP_ON_READY) and reminders_available(hass):
+                await async_setup_reminders(hass, entry, get_manager(hass))
+                return not hass.data.get(CLEANUP_ON_READY) and _BACKEND_DATA_KEY not in hass.data
             return True
         return await async_cleanup_reminders(hass)
 

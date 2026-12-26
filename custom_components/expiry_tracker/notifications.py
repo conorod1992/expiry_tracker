@@ -102,9 +102,9 @@ async def async_test_notification(hass: HomeAssistant) -> None:
             "Test notification from Expiry Tracker. No item was changed.",
         )
     except Exception as err:
-        entry.runtime_data.delivery_error = True
+        entry.runtime_data.set_delivery_error(True)
         raise ValueError("Test delivery failed. Check the notify action and target.") from err
-    entry.runtime_data.delivery_error = False
+    entry.runtime_data.set_delivery_error(False)
 
 
 def _due_event(item: ExpiryItem, state: ExpiryState, now: datetime) -> str | None:
@@ -156,7 +156,7 @@ async def async_process_notifications(hass: HomeAssistant) -> None:
         now = datetime.now(UTC)
         today = local_today()
         receipts: list[tuple[ExpiryItem, str, str]] = []
-        failed = False
+        failed = attempted = False
         for snapshot in manager.list_items():
             if not manager.active:
                 break
@@ -170,6 +170,7 @@ async def async_process_notifications(hass: HomeAssistant) -> None:
             event_key = _due_event(item, state, now)
             if not event_key:
                 continue
+            attempted = True
             if event_key == "expiry":
                 summary = (
                     f"{item.name} expires today."
@@ -205,7 +206,8 @@ async def async_process_notifications(hass: HomeAssistant) -> None:
                 receipts.clear()
         if receipts and manager.active:
             await manager.async_record_notifications(receipts)
-        manager.delivery_error = failed
+        if attempted:
+            manager.set_delivery_error(failed)
 
 
 def async_setup_notifications(
