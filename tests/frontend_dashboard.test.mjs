@@ -34,10 +34,42 @@ test("next dealable item prefers work that is ready now", () => {
 
 test("next dealable item ignores passive, closed, and disabled items", () => {
   const rows = [
-    { id: "passive", enabled: true, closed: false, requires_action: false, actionable_date: "2026-08-01", expiry_date: "2026-09-01", name: "Passive" },
-    { id: "closed", enabled: true, closed: true, requires_action: true, actionable_date: "2026-08-01", expiry_date: "2026-09-01", name: "Closed" },
-    { id: "disabled", enabled: false, closed: false, requires_action: true, actionable_date: "2026-08-01", expiry_date: "2026-09-01", name: "Disabled" },
-    { id: "active", enabled: true, closed: false, requires_action: true, actionable_date: "2026-09-10", expiry_date: "2026-10-01", name: "Active" },
+    {
+      id: "passive",
+      enabled: true,
+      closed: false,
+      requires_action: false,
+      actionable_date: "2026-08-01",
+      expiry_date: "2026-09-01",
+      name: "Passive",
+    },
+    {
+      id: "closed",
+      enabled: true,
+      closed: true,
+      requires_action: true,
+      actionable_date: "2026-08-01",
+      expiry_date: "2026-09-01",
+      name: "Closed",
+    },
+    {
+      id: "disabled",
+      enabled: false,
+      closed: false,
+      requires_action: true,
+      actionable_date: "2026-08-01",
+      expiry_date: "2026-09-01",
+      name: "Disabled",
+    },
+    {
+      id: "active",
+      enabled: true,
+      closed: false,
+      requires_action: true,
+      actionable_date: "2026-09-10",
+      expiry_date: "2026-10-01",
+      name: "Active",
+    },
   ];
   assert.equal(nextDealableItem(rows).id, "active");
 });
@@ -48,7 +80,10 @@ test("timeline sorts active items by expiry and omits archived items", () => {
     { id: "closed", enabled: true, closed: true, expiry_date: "2026-08-01", name: "Closed" },
     { id: "a", enabled: true, closed: false, expiry_date: "2026-09-01", name: "A" },
   ]);
-  assert.deepEqual(rows.map((row) => row.id), ["a", "b"]);
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ["a", "b"],
+  );
 });
 
 test("configuration warning catches urgent-before-actionable without blocking valid config", () => {

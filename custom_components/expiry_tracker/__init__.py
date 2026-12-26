@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from homeassistant.components import frontend, panel_custom
 from homeassistant.components.http.server import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_change
 
 from .const import (
     CONF_SHOW_PANEL,
@@ -62,6 +64,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ExpiryTrackerConfigEntry
     entry.async_on_unload(async_setup_notifications(hass, entry))
     await _setup_frontend(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    @callback
+    def new_day(_now: datetime) -> None:
+        async_dispatcher_send(hass, SIGNAL_UPDATED)
+
+    entry.async_on_unload(async_track_time_change(hass, new_day, hour=0, minute=0, second=0))
     return True
 
 

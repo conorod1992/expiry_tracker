@@ -26,7 +26,9 @@ export function parseLocalDate(value) {
 
 export function toIsoDate(value) {
   if (!(value instanceof Date) || Number.isNaN(value.valueOf())) return "";
-  const year = value.getFullYear();
+  if (value.getFullYear() < 1) return "0001-01-01";
+  if (value.getFullYear() > 9999) return "";
+  const year = String(value.getFullYear()).padStart(4, "0");
   const month = String(value.getMonth() + 1).padStart(2, "0");
   const day = String(value.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
@@ -80,19 +82,17 @@ export function relativeFutureDate(value, now = new Date()) {
 }
 
 export function reminderLabel(days) {
-  const known = new Map([
-    [365, "1 year before"],
-    [180, "6 months before"],
-    [90, "3 months before"],
-    [60, "2 months before"],
-    [30, "1 month before"],
-    [14, "2 weeks before"],
-    [7, "1 week before"],
-    [3, "3 days before"],
-    [1, "1 day before"],
-    [0, "On the expiry date"],
+  const count = Number(days);
+  if (!count) return "On the expiry date";
+  const about = new Map([
+    [365, "1 year"],
+    [180, "6 months"],
+    [90, "3 months"],
+    [60, "2 months"],
+    [30, "1 month"],
   ]);
-  return known.get(Number(days)) || `${days} days before`;
+  const unit = count === 1 ? "day" : "days";
+  return `${count} ${unit} before` + (about.has(count) ? ` (about ${about.get(count)})` : "");
 }
 
 export function recurrenceLabel(months) {
@@ -101,24 +101,27 @@ export function recurrenceLabel(months) {
     const years = months / 12;
     return `${years} year${years === 1 ? "" : "s"}`;
   }
-  return `${months} months`;
+  return `${months} month${months === 1 ? "" : "s"}`;
 }
 
 export function normalizeReminderThresholds(values) {
   const thresholds = values.map(Number);
-  if (thresholds.some((value) => !Number.isInteger(value) || value < 0)) {
-    throw new TypeError("Reminder thresholds must be whole numbers of zero or more days");
+  if (thresholds.some((value) => !Number.isInteger(value) || value < 0 || value > 36500)) {
+    throw new TypeError("Reminder thresholds must be whole numbers between 0 and 36500 days");
   }
   return [...new Set(thresholds)].sort((left, right) => right - left);
 }
 
 export function addMonths(value, months) {
   const parsed = parseLocalDate(value);
-  if (!parsed || !months) return "";
+  if (!parsed || !Number.isInteger(Number(months))) return "";
+  if (!Number(months)) return toIsoDate(parsed);
   const originalDay = parsed.getDate();
   parsed.setDate(1);
   parsed.setMonth(parsed.getMonth() + Number(months));
-  const finalDay = new Date(parsed.getFullYear(), parsed.getMonth() + 1, 0).getDate();
+  const monthEnd = new Date(parsed);
+  monthEnd.setMonth(monthEnd.getMonth() + 1, 0);
+  const finalDay = monthEnd.getDate();
   parsed.setDate(Math.min(originalDay, finalDay));
   return toIsoDate(parsed);
 }

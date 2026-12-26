@@ -1,203 +1,358 @@
 import {
-  STATUS_LABELS,
   addDays,
-  addMonths,
-  calculateActionDate,
   formatActionableDate,
   formatDate,
   formatDateTime,
-  groupItems,
-  normalizeReminderThresholds,
+  isPassiveItem,
   recurrenceLabel,
   relativeExpiry,
-  relativeFutureDate,
   reminderLabel,
-  summarizeItems,
+  STATUS_LABELS,
 } from "./expiry-tracker-helpers.mjs";
+import { actionInfo } from "./expiry-tracker-workflow-helpers.mjs";
+import {
+  badge,
+  button,
+  deliveryView,
+  esc,
+  icon,
+  itemIcon,
+  options,
+  shortDate,
+} from "./expiry-tracker-ui.mjs";
 
-const ICONS = {"Identity/document":"passport",Vehicle:"car",Insurance:"shield-check",Medical:"medical-bag",Professional:"certificate",Pet:"paw",Financial:"cash-clock",Home:"home-clock","Subscription/service":"web-clock",Warranty:"tools",Other:"calendar-clock"};
-const REMINDER_PRESETS = [365,180,90,60,30,14,7,3,1,0];
+const GROUPS = {
+  attention: "Needs attention",
+  acknowledged: "Dismissed · still outstanding",
+  informational: "Expired · no action needed",
+  comingUp: "Coming up",
+  later: "Later and disabled",
+};
 
-class ExpiryTrackerPanel extends HTMLElement {
-  constructor() {
-    super();
-    this.attachShadow({mode:"open"});
-    this.items=[]; this.allItems=[]; this.settings={categories:[],options:{}}; this.loading=true; this.error="";
-    this.view="list"; this.selected=null; this.modal=null; this.toast=""; this.deliverySwitching="";
-    this.filters={search:"",category:"",status:"",actionable:false,important:false,enabled:"",sort:"status"};
-  }
-  set hass(value){this._hass=value;if(!this._renewalSubscription&&value?.connection){this._renewalSubscription=value.connection.subscribeEvents(event=>this.openRequestedRenewal(event.data?.item_id),"expiry_tracker_renewal_requested");}if(!this._loaded){this._loaded=true;this.load();}}
-  set panel(value){this._panel=value;}
-  disconnectedCallback(){if(this._renewalSubscription){Promise.resolve(this._renewalSubscription).then(unsubscribe=>unsubscribe());this._renewalSubscription=null;}}
-  get locale(){return this._hass?.locale?.language||navigator.language;}
-  get remindersActive(){return this.settings.capabilities?.delivery_backend==="reminders";}
-  async call(type,data={}){return this._hass.callWS({type:`expiry_tracker/${type}`,...data});}
-  esc(value=""){const element=document.createElement("div");element.textContent=String(value??"");return element.innerHTML;}
-  icon(item){return `mdi:${ICONS[item.category]||"calendar-clock"}`;}
-
-  async load(){this.loading=true;this.render();try{this.settings=await this.call("settings");await this.refresh();}catch(error){this.handleError(error);}}
-  async refresh(){
-    try{
-      const query={limit:500,sort:this.filters.sort,
-        ...(this.filters.search&&{search:this.filters.search}),...(this.filters.category&&{category:this.filters.category}),
-        ...(this.filters.status&&{status:this.filters.status}),...(this.filters.actionable&&{actionable_only:true}),
-        ...(this.filters.important&&{important_only:true}),...(this.filters.enabled!==""&&{enabled:this.filters.enabled==="true"})};
-      const [result,globalResult]=await Promise.all([this.call("list",query),this.hasCollectionFilters()?this.call("list",{limit:500,sort:"expiry"}):Promise.resolve(null)]);
-      this.items=result.items;this.allItems=(globalResult||result).items;this.error="";await this.openRequestedRenewal(new URLSearchParams(window.location.search).get("renew"),true);
-    }catch(error){this.error=error.message||String(error);}finally{this.loading=false;this.render();}
-  }
-  handleError(error){this.error=error.message||String(error);this.loading=false;this.render();}
-  showToast(message){this.toast=message;this.render();clearTimeout(this._toastTimer);this._toastTimer=setTimeout(()=>{this.toast="";this.render();},3500);}
-
-  render(){
-    this.shadowRoot.innerHTML=`<style>${this.styles()}</style><div class="app">${this.headerView()}${this.errorView()}${this.loading?this.loadingView():this.currentView()}</div>${this.modalView()}${this.toast?`<div class="toast" role="status"><ha-icon icon="mdi:check-circle"></ha-icon>${this.esc(this.toast)}</div>`:""}`;
-    this.bind();if(this.modal)this.focusModal();
-  }
-  headerView(){const delivery=this.deliverySwitching?`<p><small><strong>${this.deliverySwitching}</strong></small></p>`:this.remindersActive?'<p><small><strong>Delivered by Reminders</strong> · Expiry Tracker decides when reminders occur. Reminders handles delivery, snoozing, dismissal and escalation.</small></p>':'<p><small><strong>Using built-in notifications</strong> · Expiry Tracker delivers notifications directly through Home Assistant.</small></p>';const canToggle=this.view!=="form"&&this.settings.is_admin&&this.settings.capabilities?.reminders_available;const toggle=canToggle?`<label class="check-row delivery-toggle"><input type="checkbox" data-use-reminders ${this.settings.options?.use_reminders?"checked":""} ${this.deliverySwitching?"disabled":""}><span>Use Reminders for delivery</span></label>`:"";const add=this.settings.is_admin?'<button class="button primary" data-action="add"><ha-icon icon="mdi:plus"></ha-icon>Add item</button>':"";return `<header class="page-header"><div><h1>Expiry Tracker</h1><p>Keep track of documents, policies and other things you don't want to let expire.</p>${delivery}${toggle}</div>${add}</header>`;}
-  errorView(){return this.error?`<div class="message error" role="alert"><ha-icon icon="mdi:alert-circle"></ha-icon><span>${this.esc(this.error)}</span><button class="text-button" data-action="retry">Retry</button></div>`:"";}
-  loadingView(){return `<div class="loading" aria-live="polite"><div class="spinner"></div><p>Loading your items…</p></div>`;}
-  currentView(){if(this.view==="form")return this.formView();if(this.view==="detail")return this.detailView(this.selected);return this.listView();}
-
-  summaryView(){
-    const {attention,urgent,next}=summarizeItems(this.allItems);
-    return `<section class="summary" aria-label="Expiry summary"><div><strong>${attention}</strong><span>need attention</span></div><div><strong>${urgent}</strong><span>urgent</span></div><div class="next"><span>Next expiry</span><strong>${next?this.esc(next.name):"Nothing upcoming"}</strong><small>${next?`${formatDate(next.expiry_date,this.locale,true)} · ${relativeExpiry(next.days_until_expiry)}`:""}</small></div></section>`;
-  }
-  hasCollectionFilters(){return Boolean(this.filters.search||this.filters.category||this.filters.status||this.filters.actionable||this.filters.important||this.filters.enabled!=="");}
-  hasFilters(){return Boolean(this.filters.search||this.filters.category||this.filters.status||this.filters.actionable||this.filters.important||this.filters.enabled!==""||this.filters.sort!=="status");}
-  listView(){
-    if(!this.items.length&&!this.hasFilters())return `${this.summaryView()}${this.filtersView()}${this.firstUseView()}`;
-    const groups=groupItems(this.items);
-    return `${this.summaryView()}${this.filtersView()}<main class="groups">${this.hasFilters()&&!this.items.length?this.emptyFilteredView():`${this.attentionSection(groups.attention)}${this.acknowledgedSection(groups.acknowledged)}${this.itemSection("Coming up","Items worth keeping an eye on, but which do not need action yet.",groups.comingUp)}${this.laterSection(groups.later)}`}</main>`;
-  }
-  attentionSection(items){return `<section class="item-group attention-group" aria-labelledby="attention-heading"><div class="section-heading"><div><h2 id="attention-heading">Needs your attention</h2><p>These items have reached a new attention stage that has not been dismissed.</p></div>${items.length?`<span class="count attention-count">${items.length}</span>`:""}</div>${items.length?`<div class="cards">${items.map(item=>this.itemCard(item,true)).join("")}</div>`:'<div class="caught-up"><ha-icon icon="mdi:check-circle-outline"></ha-icon><div><strong>Nothing needs your attention</strong><span>You’re all caught up.</span></div></div>'}</section>`;}
-  acknowledgedSection(items){return items.length?`<section class="item-group acknowledged-group" aria-labelledby="acknowledged-heading"><div class="section-heading"><div><h2 id="acknowledged-heading">Dismissed — still outstanding</h2><p>The current reminder stage is quiet, but these items have not been marked as renewed.</p></div><span class="count">${items.length}</span></div><div class="cards">${items.map(item=>this.itemCard(item,true)).join("")}</div></section>`:"";}
-  itemSection(title,description,items){return items.length?`<section class="item-group"><div class="section-heading"><div><h2>${title}</h2><p>${description}</p></div><span class="count">${items.length}</span></div><div class="cards">${items.map(item=>this.itemCard(item,false)).join("")}</div></section>`:"";}
-  laterSection(items){return items.length?`<details class="later-section" ${this.hasFilters()?"open":""}><summary><span><strong>Later and inactive</strong><small>Items that do not need your attention right now.</small></span><span class="count">${items.length}</span></summary><div class="cards">${items.map(item=>this.itemCard(item,false)).join("")}</div></details>`:"";}
-  itemCard(item,quickActions){
-    const stateText=item.acknowledged?`${item.attention_stage} reminder dismissed — still outstanding`:item.actionable?"You can deal with this now":relativeFutureDate(item.actionable_date);
-    const reminderAction=item.acknowledged?"Resume this reminder":"Dismiss reminder";
-    return `<article class="item-card state-${item.status} ${!item.enabled?"disabled":""}" tabindex="0" data-open="${item.id}" aria-label="Open ${this.esc(item.name)}"><div class="item-icon"><ha-icon icon="${this.icon(item)}"></ha-icon></div><div class="item-main"><div class="item-title-row"><h3>${this.esc(item.name)}</h3>${item.important?'<span class="priority"><ha-icon icon="mdi:star"></ha-icon>High priority</span>':""}</div><div class="item-expiry">Expires ${formatDate(item.expiry_date,this.locale,true)} <span>· ${relativeExpiry(item.days_until_expiry)}</span></div><div class="next-action">${this.esc(stateText)}</div><div class="item-meta"><ha-icon icon="${this.icon(item)}"></ha-icon>${this.esc(item.category)}${!item.enabled?" · Disabled":""}</div></div><div class="item-side"><span class="status status-${item.status}"><span class="status-dot"></span>${STATUS_LABELS[item.status]||item.status}</span>${quickActions&&this.settings.is_admin?`<div class="quick-actions"><button class="button primary small" data-item-action="renew" data-item-id="${item.id}">Mark as renewed</button><button class="button secondary small" data-item-action="ack" data-item-id="${item.id}">${reminderAction}</button></div>`:'<ha-icon class="chevron" icon="mdi:chevron-right"></ha-icon>'}</div></article>`;
-  }
-  filtersView(){
-    const categories=this.settings.categories||[];
-    return `<section class="filter-panel" aria-label="Search and filters"><div class="primary-filters"><label class="search-field"><ha-icon icon="mdi:magnify"></ha-icon><input aria-label="Search tracked items" data-filter="search" value="${this.esc(this.filters.search)}" placeholder="Search items"></label><select aria-label="Filter by category" data-filter="category"><option value="">All categories</option>${categories.map(category=>`<option value="${this.esc(category)}" ${this.filters.category===category?"selected":""}>${this.esc(category)}</option>`).join("")}</select><select aria-label="Filter by status" data-filter="status"><option value="">All states</option>${Object.entries(STATUS_LABELS).map(([value,label])=>`<option value="${value}" ${this.filters.status===value?"selected":""}>${label}</option>`).join("")}</select></div><details class="more-filters" ${this.hasFilters()?"open":""}><summary><ha-icon icon="mdi:tune"></ha-icon>More filters</summary><div class="more-filter-grid"><label class="check-row"><input type="checkbox" data-filter="actionable" ${this.filters.actionable?"checked":""}><span>Ready to deal with only</span></label><label class="check-row"><input type="checkbox" data-filter="important" ${this.filters.important?"checked":""}><span>High priority only</span></label><label><span>Show</span><select data-filter="enabled"><option value="true" ${this.filters.enabled==="true"?"selected":""}>Active items</option><option value="" ${this.filters.enabled===""?"selected":""}>Active and disabled</option><option value="false" ${this.filters.enabled==="false"?"selected":""}>Disabled items</option></select></label><label><span>Sort by</span><select data-filter="sort">${[["status","What needs attention"],["expiry","Next expiry"],["name","Name"],["actionable","When I can deal with it"]].map(([value,label])=>`<option value="${value}" ${this.filters.sort===value?"selected":""}>${label}</option>`).join("")}</select></label>${this.hasFilters()?'<button class="text-button clear-filters" data-action="clear-filters">Clear filters</button>':""}</div></details></section>`;
-  }
-  emptyFilteredView(){return `<div class="empty-state"><ha-icon icon="mdi:filter-off-outline"></ha-icon><h2>No items match these filters</h2><p>Clear the filters to see everything you’re tracking.</p><button class="button secondary" data-action="clear-filters">Clear filters</button></div>`;}
-  firstUseView(){return `<div class="empty-state"><ha-icon icon="mdi:calendar-plus"></ha-icon><h2>Nothing tracked yet</h2><p>Add a passport, insurance policy, licence, warranty or anything else with an expiry date you don’t want to miss.</p>${this.settings.is_admin?'<button class="button primary" data-action="add">Add your first item</button>':""}</div>`;}
-
-  formView(){
-    const item=this.selected||{},editing=Boolean(item.id);
-    const reminders=item.warning_thresholds||this.settings.options?.default_warning_thresholds||[180,90,30,7,1];
-    return `<div class="content-shell"><button class="back-button" data-action="back"><ha-icon icon="mdi:arrow-left"></ha-icon>Back</button><form id="item-form"><div class="view-title"><h2>${editing?`Edit ${this.esc(item.name)}`:"Add an item"}</h2><p>Tell Expiry Tracker what the item is, when it expires and when you can deal with it.</p></div>
-      ${this.formBasic(item)}${this.formActionability(item)}${this.formReminders(item,reminders)}${this.formRenewal(item)}${this.formAdvanced(item)}
-      <div class="form-actions"><button type="button" class="button secondary" data-action="back">Cancel</button><button class="button primary" type="submit">${editing?"Save changes":"Add item"}</button></div></form></div>`;
-  }
-  section(number,title,content){return `<section class="form-card"><div class="section-number">${number}</div><div class="form-section-content"><h3>${title}</h3>${content}</div></section>`;}
-  formBasic(item){return this.section(1,"Basic details",`<div class="form-grid"><label><span>What are you tracking?</span><input required name="name" autocomplete="off" value="${this.esc(item.name)}" placeholder="For example, passport or car insurance"></label><label><span>Expiry date</span><input required type="date" name="expiry_date" value="${item.expiry_date||""}"></label><label><span>Category</span><input name="category" list="categories" value="${this.esc(item.category||"Other")}"><datalist id="categories">${(this.settings.categories||[]).map(category=>`<option value="${this.esc(category)}">`).join("")}</datalist></label><label class="wide"><span>Notes <small>Optional</small></span><textarea name="notes" placeholder="Anything useful to remember">${this.esc(item.notes)}</textarea></label></div><label class="choice-card"><input type="checkbox" name="important" ${item.important?"checked":""}><ha-icon icon="mdi:star-outline"></ha-icon><span><strong>High priority</strong><small>Give this item extra prominence even when its expiry is still some time away.</small></span></label>`);}
-  formActionability(item){
-    const choices=[["immediate","Any time","There is no waiting period."],["offset","A certain time before expiry","Choose how long before the expiry date."],["date","From a specific date","Use a known opening or eligibility date."]];
-    return this.section(2,"When can you deal with it?",`<p class="help">Some items can only be renewed or dealt with shortly before they expire.</p><div class="choice-list">${choices.map(([value,label,description])=>`<label><input type="radio" name="actionable_mode" value="${value}" ${(item.actionable_mode||"offset")===value?"checked":""}><span><strong>${label}</strong><small>${description}</small></span></label>`).join("")}</div><div class="conditional offset action-control"><label><span>How long before expiry?</span><div class="joined-control"><input type="number" min="0" name="actionable_offset_value" value="${item.actionable_offset_value??30}"><select name="actionable_offset_unit"><option value="days" ${item.actionable_offset_unit!=="months"?"selected":""}>days</option><option value="months" ${item.actionable_offset_unit==="months"?"selected":""}>months</option></select></div></label></div><div class="conditional date action-control"><label><span>Can be dealt with from</span><input type="date" name="actionable_from" value="${item.actionable_from||""}"></label></div><p id="action-preview" class="calculated-date" aria-live="polite"></p>`);
-  }
-  reminderRow(days,index){
-    const numeric=Number(days),hasValue=days!==null&&days!==undefined&&days!==""&&Number.isInteger(numeric)&&numeric>=0;
-    const custom=!hasValue||!REMINDER_PRESETS.includes(numeric),removeLabel=hasValue?reminderLabel(numeric):"custom reminder";
-    return `<div class="reminder-row" data-reminder-row><ha-icon icon="mdi:bell-outline"></ha-icon><div class="reminder-controls"><select data-reminder-preset aria-label="Reminder ${index+1}">${REMINDER_PRESETS.map(value=>`<option value="${value}" ${!custom&&numeric===value?"selected":""}>${reminderLabel(value)}</option>`).join("")}<option value="custom" ${custom?"selected":""}>Custom…</option></select><label class="custom-reminder" ${custom?"":"hidden"}><input type="number" min="0" step="1" inputmode="numeric" data-custom-days aria-label="Custom reminder days before expiry" value="${custom&&hasValue?numeric:""}" ${custom?"required":""}><span>days before</span></label></div><button type="button" class="icon-button" data-remove-reminder aria-label="Remove ${removeLabel}" title="Remove reminder"><ha-icon icon="mdi:close"></ha-icon></button></div>`;
-  }
-  formReminders(item,reminders){const active=this.remindersActive;const delivery=active?'<div class="delivery-status"><strong>Delivered by Reminders</strong><small>Expiry Tracker decides when reminders occur. These dates are synchronized to Reminders; it handles delivery, snoozing, dismissal and escalation.</small></div>':'<div class="delivery-status"><strong>Using built-in notifications</strong><small>Expiry Tracker delivers notifications directly through Home Assistant.</small></div>';const nativeControls=`<div class="native-reminder-controls" ${active?"hidden":""}><label class="choice-card"><input type="checkbox" name="require_acknowledgement" ${item.require_acknowledgement?"checked":""}><ha-icon icon="mdi:bell-check-outline"></ha-icon><span><strong>Require dismissal</strong><small>Keep reminding me until I dismiss the current actionable, urgent, or expiry stage. Dismissal is never renewal.</small></span></label><div class="ack-options"><label class="check-row"><input type="checkbox" name="repeat_until_acknowledged" ${item.repeat_until_acknowledged?"checked":""}><span>Repeat reminders until dismissed</span></label><label><span>Repeat every</span><div class="joined-control"><input type="number" min="1" name="repeat_interval_hours" value="${item.repeat_interval_hours||24}"><span class="suffix">hours</span></div></label></div></div>`;const managed=active?'<p class="help managed-by-reminders">Dismissal and escalation are handled by Reminders.</p>':"";return this.section(3,"Reminders",`${delivery}<p class="help">Reminders give you advance notice. They do not mean the item can already be renewed or dealt with.</p><div class="field-heading"><span>Reminder schedule</span><small>Add as many reminders as you need.</small></div><div id="reminder-list" class="reminder-list">${reminders.map((days,index)=>this.reminderRow(days,index)).join("")}</div><button type="button" class="button secondary add-reminder" data-action="add-reminder"><ha-icon icon="mdi:plus"></ha-icon>Add reminder</button><div class="form-grid reminder-settings"><label><span>Treat as urgent</span><div class="joined-control"><input type="number" min="0" name="urgent_days_before" value="${item.urgent_days_before??this.settings.options?.default_urgent_days??7}"><span class="suffix">days before expiry</span></div></label></div><div class="notification-options"><label class="check-row"><input type="checkbox" name="notify_actionable" ${item.notify_actionable!==false?"checked":""}><span>Notify when I can start dealing with it</span></label><label class="check-row"><input type="checkbox" name="notify_urgent" ${item.notify_urgent!==false?"checked":""}><span>Notify when it becomes urgent</span></label><label class="check-row"><input type="checkbox" name="notify_expiry" ${item.notify_expiry!==false?"checked":""}><span>Notify on the expiry date</span></label></div>${nativeControls}${managed}`);}
-  formRenewal(item){return this.section(4,"Renewal",`<label><span>Typical renewal period</span><select name="recurrence_months"><option value="">I’ll enter the new date myself</option>${[[12,"1 year"],[36,"3 years"],[60,"5 years"],[120,"10 years"]].map(([value,label])=>`<option value="${value}" ${item.recurrence_months==value?"selected":""}>${label}</option>`).join("")}</select></label><p class="help renewal-help"><ha-icon icon="mdi:information-outline"></ha-icon>When you mark this item as renewed, this period can suggest its next expiry date. The date is never changed automatically.</p>`);}
-  formAdvanced(item){return `<details class="advanced form-card" ${item.aliases?.length||item.expose_entity||item.enabled===false?"open":""}><summary><span><strong>Advanced</strong><small>Other names, Home Assistant sensor and active state</small></span><ha-icon icon="mdi:chevron-down"></ha-icon></summary><div class="advanced-fields"><label><span>Other names <small>comma separated</small></span><input name="aliases" value="${this.esc((item.aliases||[]).join(", "))}" placeholder="For search and Assist"></label><label class="choice-card"><input type="checkbox" name="expose_entity" ${item.expose_entity?"checked":""}><ha-icon icon="mdi:home-assistant"></ha-icon><span><strong>Create a Home Assistant sensor for this item</strong><small>Useful for dashboards and automations that need this specific expiry.</small></span></label><label class="choice-card"><input type="checkbox" name="enabled" ${item.enabled!==false?"checked":""}><ha-icon icon="mdi:toggle-switch-outline"></ha-icon><span><strong>Active</strong><small>Disabled items remain stored but do not appear in attention or notification results.</small></span></label></div></details>`;}
-
-  detailView(item){
-    if(!item)return this.listView();
-    const canAct=["actionable","urgent","expired"].includes(item.status);
-    const reminderSummary=item.warning_thresholds?.length?item.warning_thresholds.map(reminderLabel).join(", "):"No advance reminders";
-    return `<div class="content-shell detail-shell"><button class="back-button" data-action="back"><ha-icon icon="mdi:arrow-left"></ha-icon>All items</button><section class="detail-header state-${item.status}"><div class="detail-icon"><ha-icon icon="${this.icon(item)}"></ha-icon></div><div class="detail-identity"><span class="category">${this.esc(item.category)}</span><h2>${this.esc(item.name)}</h2><div class="detail-expiry">Expires ${formatDate(item.expiry_date,this.locale)} <span>· ${relativeExpiry(item.days_until_expiry)}</span></div></div><div class="detail-state"><span class="status status-${item.status}"><span class="status-dot"></span>${STATUS_LABELS[item.status]}</span>${item.important?'<span class="priority"><ha-icon icon="mdi:star"></ha-icon>High priority</span>':""}</div></section>
-      <section class="what-next"><div><h3>${item.requires_attention?"This needs your attention":item.acknowledged?`${item.attention_stage} reminder dismissed`:canAct?"You can deal with this now":"No action needed yet"}</h3><p>${item.acknowledged?`The ${item.attention_stage} stage is quiet, but the expiry date has not changed. A later stage will require attention again.`:item.requires_attention?"Once you’ve completed the real-world task, record the new expiry date here.":relativeFutureDate(item.actionable_date)}</p></div>${this.settings.is_admin?`<div class="primary-workflows"><button class="button primary prominent" data-action="renew"><ha-icon icon="mdi:calendar-check"></ha-icon><span>Mark as renewed<small>Update to the new expiry date</small></span></button>${item.acknowledged?'<button class="button secondary" data-action="ack"><ha-icon icon="mdi:bell-refresh"></ha-icon>Resume this reminder</button>':'<button class="button secondary" data-action="ack"><ha-icon icon="mdi:bell-check-outline"></ha-icon>Dismiss reminder</button>'}</div>`:""}${!item.acknowledged&&item.attention_stage?'<p class="ack-explanation"><ha-icon icon="mdi:information-outline"></ha-icon><span><strong>Dismiss reminder</strong> quiets only this attention stage. It does not change the expiry date or mark this item as renewed.</span></p>':""}</section>
-      <div class="detail-grid"><section class="info-card"><h3>Dates</h3>${this.dateRow("Expires",item.expiry_date,"calendar-remove")}${this.dateRow("Can be dealt with from",formatActionableDate(item.actionable_mode,item.actionable_date,this.locale),"calendar-check",true)}${this.dateRow("Reminders begin",item.warning_date,"bell-outline")}${this.dateRow("Treat as urgent from",item.urgent_date,"alert-outline")}</section><section class="info-card"><h3>Reminder settings</h3><dl><dt>Delivery</dt><dd>${this.remindersActive?"Reminders · Managed by Reminders":"Built-in notifications"}</dd><dt>Schedule</dt><dd>${this.esc(reminderSummary)}</dd><dt>Current stage</dt><dd>${item.attention_stage||"Informational only"} · ${item.acknowledged?"Dismissed — still outstanding":"Not dismissed"}</dd>${this.remindersActive?"":`<dt>Repeats</dt><dd>${item.repeat_until_acknowledged?`Every ${item.repeat_interval_hours} hours until dismissed`:"No repeated reminders"}</dd>`}</dl></section><section class="info-card"><h3>Renewal settings</h3><dl><dt>Typical renewal period</dt><dd>${recurrenceLabel(item.recurrence_months)}</dd><dt>How renewal works</dt><dd>You’ll confirm the renewed item’s new expiry date. It is never changed automatically.</dd></dl></section><section class="info-card history-card"><h3>History</h3>${this.historyView(item.history||[])}</section></div>
-      ${this.settings.is_admin?`<section class="management"><h3>Manage item</h3><div><button class="button secondary" data-action="edit"><ha-icon icon="mdi:pencil"></ha-icon>Edit</button><button class="button secondary" data-action="toggle"><ha-icon icon="mdi:${item.enabled?"pause":"play"}"></ha-icon>${item.enabled?"Disable":"Enable"}</button><button class="button danger" data-action="delete"><ha-icon icon="mdi:delete-outline"></ha-icon>Delete</button></div></section>`:""}</div>`;
-  }
-  dateRow(label,value,icon,formatted=false){const display=formatted?value:value?formatDate(value,this.locale):"Not configured";return `<div class="date-row"><ha-icon icon="mdi:${icon}"></ha-icon><span><small>${label}</small><strong>${this.esc(display)}</strong></span></div>`;}
-  historyView(history){
-    if(!history.length)return '<p class="help">Renewals and reminder acknowledgements will appear here.</p>';
-    const labels={renewed:"Marked as renewed",acknowledged:"Reminder dismissed",acknowledgement_reset:"Reminder resumed"};
-    return `<div class="history-list">${history.slice().reverse().map(entry=>`<div class="history-entry"><ha-icon icon="mdi:history"></ha-icon><span><strong>${this.esc(labels[entry.type]||entry.type.replaceAll("_"," "))}${entry.stage?` · ${this.esc(entry.stage)}`:""}</strong><small>${formatDateTime(entry.at,this.locale)}</small>${entry.previous_expiry_date?`<em>${formatDate(entry.previous_expiry_date,this.locale,true)} <ha-icon icon="mdi:arrow-right"></ha-icon> ${formatDate(entry.new_expiry_date,this.locale,true)}</em>`:""}</span></div>`).join("")}</div>`;
-  }
-
-  modalView(){
-    if(!this.modal)return "";const item=this.modal.item;
-    if(this.modal.type==="renew"){
-      const suggestion=item.recurrence_months?addMonths(item.expiry_date,item.recurrence_months):"";
-      return `<div class="dialog-backdrop" data-backdrop><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="renew-title" tabindex="-1" data-dialog><form id="renew-form"><div class="dialog-icon success-icon"><ha-icon icon="mdi:calendar-check"></ha-icon></div><h2 id="renew-title">Mark ${this.esc(item.name)} as renewed</h2><p>Use this after you’ve completed the real-world renewal or replacement. Enter the expiry date of the renewed item.</p><div class="previous-date"><span>Previous expiry date</span><strong>${formatDate(item.expiry_date,this.locale)}</strong></div><label><span>New expiry date</span><input required type="date" name="new_expiry_date" min="${addDays(item.expiry_date,1)}" value="${suggestion}"></label>${suggestion?`<p class="suggestion"><ha-icon icon="mdi:lightbulb-outline"></ha-icon>We’ve suggested the next expiry based on the usual ${recurrenceLabel(item.recurrence_months).toLowerCase()} renewal period. Change it if necessary.</p>`:""}<div class="dialog-actions"><button type="button" class="button secondary" data-action="close-modal">Cancel</button><button type="submit" class="button primary">Mark as renewed</button></div></form></div></div>`;
-    }
-    if(this.modal.type==="ack")return `<div class="dialog-backdrop" data-backdrop><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="ack-title" tabindex="-1" data-dialog><div class="dialog-icon"><ha-icon icon="mdi:bell-check-outline"></ha-icon></div><h2 id="ack-title">Dismiss this ${this.esc(item.attention_stage)} reminder?</h2><p>This quiets only the current attention stage. Urgent and expiry stages will still ask for attention later.</p><div class="important-note"><ha-icon icon="mdi:alert-outline"></ha-icon><span><strong>This does not mark ${this.esc(item.name)} as renewed.</strong>The expiry date will stay ${formatDate(item.expiry_date,this.locale)}.</span></div><div class="dialog-actions"><button class="button secondary" data-action="close-modal">Cancel</button><button class="button primary" data-action="confirm-ack">Dismiss reminder</button></div></div></div>`;
-    return `<div class="dialog-backdrop" data-backdrop><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title" tabindex="-1" data-dialog><div class="dialog-icon danger-icon"><ha-icon icon="mdi:delete-outline"></ha-icon></div><h2 id="delete-title">Delete ${this.esc(item.name)}?</h2><p>This permanently removes the item and its history. This cannot be undone.</p><div class="dialog-actions"><button class="button secondary" data-action="close-modal">Cancel</button><button class="button danger filled" data-action="confirm-delete">Delete item</button></div></div></div>`;
-  }
-
-  bind(){
-    this.shadowRoot.querySelectorAll("[data-action]").forEach(element=>element.addEventListener("click",()=>this.action(element.dataset.action)));
-    this.shadowRoot.querySelectorAll("[data-backdrop]").forEach(element=>element.addEventListener("click",event=>{if(event.target===element)this.action("close-modal");}));
-    this.shadowRoot.querySelectorAll("[data-open]").forEach(element=>{element.addEventListener("click",()=>this.open(element.dataset.open));element.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" "){event.preventDefault();this.open(element.dataset.open);}});});
-    this.shadowRoot.querySelectorAll("[data-item-action]").forEach(element=>element.addEventListener("click",event=>{event.stopPropagation();const item=this.items.find(row=>row.id===element.dataset.itemId);element.dataset.itemAction==="renew"?this.openRenew(item):this.openAcknowledge(item);}));
-    this.shadowRoot.querySelectorAll("[data-filter]").forEach(element=>{const eventName=element.dataset.filter==="search"?"input":"change";element.addEventListener(eventName,()=>{const key=element.dataset.filter;this.filters[key]=element.type==="checkbox"?element.checked:element.value;clearTimeout(this._filterTimer);this._filterTimer=setTimeout(()=>this.refresh(),key==="search"?250:0);});});
-    const form=this.shadowRoot.querySelector("#item-form");if(form){form.addEventListener("submit",event=>this.submitItem(event));form.addEventListener("change",()=>this.updateFormConditions());form.addEventListener("input",()=>this.updateActionPreview());this.bindReminderButtons();this.updateFormConditions();}this.shadowRoot.querySelectorAll("[data-use-reminders]").forEach(element=>element.addEventListener("change",()=>this.toggleReminders(element)));
-    const renewForm=this.shadowRoot.querySelector("#renew-form");if(renewForm)renewForm.addEventListener("submit",event=>this.submitRenewal(event));
-  }
-  bindReminderButtons(){this.shadowRoot.querySelectorAll("[data-remove-reminder]").forEach(button=>{if(button.dataset.bound)return;button.dataset.bound="true";button.addEventListener("click",()=>button.closest("[data-reminder-row]").remove());});this.shadowRoot.querySelectorAll("[data-reminder-preset]").forEach(select=>{if(select.dataset.bound)return;select.dataset.bound="true";select.addEventListener("change",()=>this.toggleCustomReminder(select.closest("[data-reminder-row]"),true));});}
-  toggleCustomReminder(row,focus=false){const select=row.querySelector("[data-reminder-preset]"),field=row.querySelector(".custom-reminder"),input=row.querySelector("[data-custom-days]"),custom=select.value==="custom";field.hidden=!custom;input.required=custom;input.setCustomValidity("");if(custom&&focus)input.focus();}
-  updateFormConditions(){const form=this.shadowRoot.querySelector("#item-form");if(!form)return;const mode=new FormData(form).get("actionable_mode");form.querySelectorAll(".conditional").forEach(element=>element.hidden=!element.classList.contains(mode));form.querySelector(".ack-options").hidden=!form.elements.require_acknowledgement.checked;this.updateActionPreview();}
-  updateActionPreview(){const form=this.shadowRoot.querySelector("#item-form"),preview=this.shadowRoot.querySelector("#action-preview");if(!form||!preview)return;const data=new FormData(form),result=calculateActionDate(data.get("expiry_date"),data.get("actionable_mode"),data.get("actionable_offset_value"),data.get("actionable_offset_unit"),data.get("actionable_from"));preview.textContent=result==="anytime"?"You can deal with this at any time.":result?`You can start dealing with this from ${formatDate(result,this.locale)}.`:"Choose an expiry date to see when you can start dealing with it.";}
-  focusModal(){const dialog=this.shadowRoot.querySelector("[data-dialog]");if(!dialog)return;dialog.focus();dialog.addEventListener("keydown",event=>{if(event.key==="Escape")this.action("close-modal");if(event.key!=="Tab")return;const focusable=[...dialog.querySelectorAll("button,input,select")].filter(element=>!element.disabled);const first=focusable[0],last=focusable.at(-1);if(event.shiftKey&&this.shadowRoot.activeElement===first){event.preventDefault();last.focus();}else if(!event.shiftKey&&this.shadowRoot.activeElement===last){event.preventDefault();first.focus();}});}
-
-  open(id){this.selected=this.items.find(item=>item.id===id);this.view="detail";this.render();}
-  async openRequestedRenewal(id,fromUrl=false){if(!id||this.modal?.type==="renew"&&this.modal.item.id===id)return;let item=this.allItems.find(row=>row.id===id);if(!item){try{item=await this.call("get",{item_id:id});}catch{return;}}this.selected=item;this.view="detail";this.modal={type:"renew",item};if(fromUrl){const url=new URL(window.location.href);url.searchParams.delete("renew");history.replaceState(history.state,"",`${url.pathname}${url.search}${url.hash}`);}}
-  openRenew(item=this.selected){this.modal={type:"renew",item};this.render();}
-  openAcknowledge(item=this.selected){if(item.acknowledged){this.resetAcknowledgement(item);return;}this.modal={type:"ack",item};this.render();}
-  async action(name){
-    if(name==="retry")return this.load();
-    if(name==="add"){this.selected=null;this.view="form";return this.render();}
-    if(name==="back"){this.modal=null;this.selected=null;this.view="list";return this.refresh();}
-    if(name==="clear-filters"){this.filters={search:"",category:"",status:"",actionable:false,important:false,enabled:"",sort:"status"};return this.refresh();}
-    if(name==="close-modal"){this.modal=null;return this.render();}
-    if(name==="add-reminder")return this.addReminderRow();
-    if(name==="edit"){this.view="form";return this.render();}
-    if(name==="renew")return this.openRenew();
-    if(name==="ack")return this.openAcknowledge();
-    if(name==="delete"){this.modal={type:"delete",item:this.selected};return this.render();}
-    if(name==="confirm-ack")return this.confirmAcknowledgement();
-    if(name==="confirm-delete")return this.confirmDelete();
-    if(name==="toggle")return this.toggleEnabled();
-  }
-  async toggleReminders(element){const useReminders=element.checked;this.deliverySwitching=useReminders?"Switching to Reminders…":"Switching to built-in notifications…";this.render();try{await this.call("update_delivery",{use_reminders:useReminders});await this.refreshDeliverySettings(useReminders);this.deliverySwitching="";await this.refresh();this.showToast(this.remindersActive?"Reminders delivers notifications":"Using built-in notifications");}catch(error){this.deliverySwitching="";try{this.settings=await this.call("settings");}catch{}this.handleError(error);}}
-  async refreshDeliverySettings(useReminders){const backend=useReminders?"reminders":"native";for(let attempt=0;attempt<20;attempt+=1){const settings=await this.call("settings");if(settings.options?.use_reminders===useReminders&&settings.capabilities?.delivery_backend===backend){this.settings=settings;return;}await new Promise(resolve=>setTimeout(resolve,250));}throw new Error(`Delivery backend did not switch to ${useReminders?"Reminders":"built-in notifications"}`);}
-  addReminderRow(){const list=this.shadowRoot.querySelector("#reminder-list");if(!list)return;const wrapper=document.createElement("div");wrapper.innerHTML=this.reminderRow(null,list.children.length);list.append(wrapper.firstElementChild);this.bindReminderButtons();wrapper.remove();const input=list.lastElementChild.querySelector("[data-custom-days]");input.focus();}
-  async submitItem(event){
-    event.preventDefault();const form=event.target,data=new FormData(form),payload=Object.fromEntries(data.entries());
-    ["important","enabled","expose_entity","notify_actionable","notify_urgent","notify_expiry","require_acknowledgement","repeat_until_acknowledged"].forEach(field=>payload[field]=form.elements[field].checked);
-    payload.aliases=String(payload.aliases||"").split(",").map(value=>value.trim()).filter(Boolean);
-    const reminderValues=[];for(const row of form.querySelectorAll("[data-reminder-row]")){const preset=row.querySelector("[data-reminder-preset]"),customInput=row.querySelector("[data-custom-days]");customInput.setCustomValidity("");const value=preset.value==="custom"?Number(customInput.value):Number(preset.value);if(!Number.isInteger(value)||value<0||customInput.value===""&&preset.value==="custom"){customInput.setCustomValidity("Enter a whole number of zero or more days");customInput.reportValidity();return;}reminderValues.push(value);}payload.warning_thresholds=normalizeReminderThresholds(reminderValues);
-    ["actionable_offset_value","urgent_days_before","repeat_interval_hours","recurrence_months"].forEach(field=>payload[field]=payload[field]===""?null:Number(payload[field]));
-    if(!payload.actionable_from)payload.actionable_from=null;if(!payload.notes)payload.notes=null;
-    try{const editing=Boolean(this.selected?.id);this.selected=editing?await this.call("update",{item_id:this.selected.id,...payload}):await this.call("create",payload);this.view="detail";this.showToast(editing?"Item saved":"Item added");}catch(error){this.handleError(error);}
-  }
-  async submitRenewal(event){event.preventDefault();const newDate=new FormData(event.target).get("new_expiry_date");try{this.selected=await this.call("renew",{item_id:this.modal.item.id,new_expiry_date:newDate});this.modal=null;this.view="detail";this.showToast(`${this.selected.name} marked as renewed`);}catch(error){this.handleError(error);}}
-  async confirmAcknowledgement(){try{this.selected=await this.call("acknowledge",{item_id:this.modal.item.id,acknowledged:true,stage:this.modal.item.attention_stage});this.modal=null;this.view="detail";this.showToast("Current reminder dismissed — expiry date unchanged");}catch(error){this.handleError(error);}}
-  async resetAcknowledgement(item){try{this.selected=await this.call("acknowledge",{item_id:item.id,acknowledged:false});this.view="detail";this.showToast("Current reminder resumed");}catch(error){this.handleError(error);}}
-  async confirmDelete(){try{await this.call("delete",{item_id:this.modal.item.id});this.modal=null;this.selected=null;this.view="list";this.showToast("Item deleted");await this.refresh();}catch(error){this.handleError(error);}}
-  async toggleEnabled(){try{this.selected=await this.call("update",{item_id:this.selected.id,enabled:!this.selected.enabled});this.showToast(this.selected.enabled?"Item enabled":"Item disabled");}catch(error){this.handleError(error);}}
-
-  styles(){return `
-    :host{--et-success:var(--success-color,#2e7d32);--et-warning:var(--warning-color,#f9a825);--et-error:var(--error-color,#db4437);--et-info:var(--info-color,#039be5);display:block;min-height:100vh;color:var(--primary-text-color);background:var(--primary-background-color);font-family:var(--paper-font-body1_-_font-family,Roboto,sans-serif)}
-    *{box-sizing:border-box}button,input,select,textarea{font:inherit}button{color:inherit}.app{max-width:1200px;margin:auto;padding:28px clamp(16px,4vw,40px) 72px}.page-header{display:flex;align-items:center;justify-content:space-between;gap:24px;margin-bottom:24px}.page-header h1{margin:0 0 6px;font-size:clamp(28px,4vw,38px);font-weight:500}.page-header p,.view-title p{margin:0;color:var(--secondary-text-color);line-height:1.5}.button{min-height:42px;border:1px solid var(--divider-color);border-radius:var(--ha-card-border-radius,12px);padding:0 16px;display:inline-flex;align-items:center;justify-content:center;gap:8px;background:var(--card-background-color);cursor:pointer;font-weight:500}.button:hover{background:color-mix(in srgb,var(--primary-text-color) 6%,var(--card-background-color))}.button.primary{background:var(--primary-color);border-color:var(--primary-color);color:var(--text-primary-color,#fff)}.button.secondary{color:var(--primary-color)}.button.danger{color:var(--et-error);border-color:color-mix(in srgb,var(--et-error) 40%,var(--divider-color))}.button.danger.filled{background:var(--et-error);color:#fff}.button.small{min-height:36px;padding:0 12px;font-size:13px}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:3px solid color-mix(in srgb,var(--primary-color) 60%,transparent);outline-offset:2px}
-    .summary{display:grid;grid-template-columns:130px 110px minmax(240px,1fr);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:var(--ha-card-border-radius,12px);box-shadow:var(--ha-card-box-shadow,none);margin-bottom:16px;overflow:hidden}.summary>div{min-height:88px;padding:16px 20px;display:flex;flex-direction:column;justify-content:center;border-right:1px solid var(--divider-color)}.summary>div:last-child{border:0}.summary strong{font-size:25px;font-weight:500}.summary span,.summary small{color:var(--secondary-text-color);font-size:13px}.summary .next strong{font-size:16px;margin:4px 0}
-    .filter-panel,.form-card,.info-card,.detail-header,.what-next,.management{background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:var(--ha-card-border-radius,12px);box-shadow:var(--ha-card-box-shadow,none)}.filter-panel{margin-bottom:30px}.primary-filters{display:grid;grid-template-columns:minmax(220px,1fr) 190px 180px;gap:10px;padding:12px}input,select,textarea{width:100%;min-height:42px;border:1px solid var(--divider-color);border-radius:8px;padding:9px 11px;color:var(--primary-text-color);background:var(--card-background-color)}textarea{min-height:90px;resize:vertical}.search-field{display:flex;align-items:center;gap:8px;border:1px solid var(--divider-color);border-radius:8px;padding:0 11px}.search-field input{border:0;padding-left:0;outline:0;background:transparent}.more-filters{border-top:1px solid var(--divider-color)}.more-filters summary{width:max-content;min-height:42px;display:flex;align-items:center;gap:7px;padding:0 14px;color:var(--primary-color);cursor:pointer;list-style:none}.more-filter-grid{padding:12px 14px 16px;display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));align-items:end;gap:14px}label>span,.field-heading>span{display:block;margin-bottom:7px;font-size:13px;font-weight:500}label small,.field-heading small{color:var(--secondary-text-color);font-weight:400}.check-row{display:flex;align-items:center;gap:9px;min-height:42px;cursor:pointer}.check-row input{width:18px;min-height:18px;accent-color:var(--primary-color)}.check-row span{margin:0}.text-button{border:0;background:transparent;color:var(--primary-color);padding:8px;cursor:pointer;font-weight:500}
-    .groups{display:grid;gap:34px}.section-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:13px}.section-heading h2{font-size:21px;font-weight:500;margin:0 0 4px}.section-heading p{color:var(--secondary-text-color);margin:0;font-size:14px}.count{min-width:28px;height:28px;border-radius:14px;display:inline-grid;place-items:center;background:color-mix(in srgb,var(--secondary-text-color) 12%,transparent);font-size:13px}.attention-count{background:color-mix(in srgb,var(--et-warning) 22%,transparent)}.cards{display:grid;gap:9px}.item-card{display:grid;grid-template-columns:48px minmax(0,1fr) auto;align-items:center;gap:15px;padding:17px;background:var(--card-background-color);border:1px solid var(--divider-color);border-left:4px solid transparent;border-radius:var(--ha-card-border-radius,12px);box-shadow:var(--ha-card-box-shadow,none);cursor:pointer}.item-card:hover{border-color:color-mix(in srgb,var(--primary-color) 45%,var(--divider-color))}.item-card.state-actionable{border-left-color:var(--et-info)}.item-card.state-urgent{border-left-color:var(--et-warning)}.item-card.state-expired{border-left-color:var(--et-error)}.item-card.disabled{opacity:.58}.item-icon,.detail-icon{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,transparent)}.item-main{min-width:0}.item-title-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.item-title-row h3{margin:0;font-size:17px;font-weight:500;overflow-wrap:anywhere}.priority{display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--et-warning);font-weight:600}.priority ha-icon{--mdc-icon-size:15px}.item-expiry{margin-top:5px;font-size:14px}.item-expiry span,.next-action,.item-meta{color:var(--secondary-text-color)}.next-action{margin-top:5px;font-size:13px}.item-meta{display:flex;align-items:center;gap:4px;margin-top:8px;font-size:11px}.item-meta ha-icon{--mdc-icon-size:13px}.item-side{min-width:170px;align-self:stretch;display:flex;flex-direction:column;justify-content:space-between;align-items:flex-end;gap:12px}.status{display:inline-flex;align-items:center;gap:6px;width:max-content;padding:5px 9px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.35px;background:color-mix(in srgb,var(--secondary-text-color) 10%,transparent)}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--secondary-text-color)}.status-warning .status-dot,.status-urgent .status-dot{background:var(--et-warning)}.status-actionable .status-dot{background:var(--et-info)}.status-expired .status-dot{background:var(--et-error)}.status-valid .status-dot{background:var(--et-success)}.quick-actions{display:flex;gap:7px}.chevron{color:var(--secondary-text-color);margin:auto 0}.caught-up{min-height:84px;display:flex;align-items:center;gap:14px;padding:16px 20px;color:var(--et-success);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:var(--ha-card-border-radius,12px)}.caught-up div{display:flex;flex-direction:column;gap:3px}.caught-up span{color:var(--secondary-text-color);font-size:13px}.later-section{border-top:1px solid var(--divider-color);padding-top:8px}.later-section>summary{min-height:56px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;list-style:none}.later-section>summary span:first-child{display:flex;flex-direction:column;gap:4px}.later-section>summary small{color:var(--secondary-text-color);font-weight:400}.later-section[open]>summary{margin-bottom:10px}
-    .empty-state,.loading{min-height:310px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}.empty-state>ha-icon{--mdc-icon-size:58px;color:var(--secondary-text-color)}.empty-state h2{margin:18px 0 6px;font-size:22px;font-weight:500}.empty-state p{margin:0 0 18px;max-width:500px;color:var(--secondary-text-color);line-height:1.5}.spinner{width:38px;height:38px;border:4px solid var(--divider-color);border-top-color:var(--primary-color);border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.message{display:flex;align-items:center;gap:10px;padding:12px 14px;margin-bottom:16px;border-radius:var(--ha-card-border-radius,12px)}.message.error{color:var(--et-error);background:color-mix(in srgb,var(--et-error) 10%,var(--card-background-color));border:1px solid color-mix(in srgb,var(--et-error) 35%,var(--divider-color))}.message span{flex:1}
-    .content-shell{max-width:900px;margin:auto}.back-button{border:0;background:transparent;color:var(--primary-color);display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:0 4px;margin-bottom:12px;cursor:pointer}.view-title{margin-bottom:20px}.view-title h2{margin:0 0 7px;font-size:28px;font-weight:500}.form-card{display:grid;grid-template-columns:38px 1fr;gap:14px;padding:23px;margin-bottom:14px}.section-number{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,transparent);font-weight:600}.form-section-content{min-width:0}.form-section-content h3{margin:3px 0 5px;font-size:19px;font-weight:500}.help{color:var(--secondary-text-color);line-height:1.5;font-size:13px}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:18px}.wide{grid-column:1/-1}.choice-card{display:flex;align-items:flex-start;gap:12px;margin-top:18px;padding:14px;border:1px solid var(--divider-color);border-radius:10px;cursor:pointer}.choice-card>input{width:18px;min-height:18px;margin-top:3px;accent-color:var(--primary-color)}.choice-card>ha-icon{color:var(--primary-color)}.choice-card>span{margin:0;display:flex;flex-direction:column;gap:3px}.choice-list{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:17px}.choice-list label{position:relative}.choice-list input{position:absolute;opacity:0}.choice-list span{display:flex;min-height:94px;flex-direction:column;gap:6px;padding:13px;border:1px solid var(--divider-color);border-radius:10px;cursor:pointer}.choice-list input:checked+span{border:2px solid var(--primary-color);padding:12px;background:color-mix(in srgb,var(--primary-color) 8%,transparent)}.action-control{max-width:370px;margin-top:16px}.joined-control{display:flex;align-items:stretch}.joined-control>*{border-radius:0}.joined-control>*:first-child{border-radius:8px 0 0 8px}.joined-control>*:last-child{border-radius:0 8px 8px 0}.joined-control input{max-width:115px}.joined-control .suffix{display:flex;align-items:center;padding:0 11px;border:1px solid var(--divider-color);border-left:0;color:var(--secondary-text-color);white-space:nowrap;font-size:13px}.calculated-date{min-height:34px;margin:14px 0 0;padding:9px 11px;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 8%,transparent);border-radius:8px;font-size:13px}.field-heading{display:flex;flex-direction:column;gap:2px;margin-top:18px}.reminder-list{display:grid;gap:7px;max-width:560px}.reminder-row{display:grid;grid-template-columns:28px 1fr 40px;align-items:center;gap:6px}.reminder-row>ha-icon{color:var(--secondary-text-color);--mdc-icon-size:20px}.reminder-controls{display:grid;grid-template-columns:minmax(170px,1fr) auto;gap:7px}.custom-reminder{display:flex;align-items:stretch}.custom-reminder input{width:78px;border-radius:8px 0 0 8px}.custom-reminder span{display:flex;align-items:center;margin:0;padding:0 10px;border:1px solid var(--divider-color);border-left:0;border-radius:0 8px 8px 0;color:var(--secondary-text-color);white-space:nowrap;font-size:13px}.icon-button{width:40px;height:40px;border:0;border-radius:50%;display:grid;place-items:center;background:transparent;cursor:pointer;color:var(--secondary-text-color)}.add-reminder{margin:10px 0 4px 34px}.reminder-settings{max-width:480px}.notification-options{display:grid;gap:3px;margin-top:15px}.ack-options{display:grid;grid-template-columns:1fr 220px;align-items:end;gap:16px;padding:14px;background:color-mix(in srgb,var(--primary-text-color) 4%,transparent);border-radius:0 0 10px 10px}.renewal-help{display:flex;gap:7px;align-items:flex-start}.renewal-help ha-icon{--mdc-icon-size:18px}.advanced{display:block;padding:0}.advanced>summary{min-height:66px;display:flex;align-items:center;justify-content:space-between;padding:0 22px;cursor:pointer;list-style:none}.advanced>summary span{display:flex;flex-direction:column;gap:3px}.advanced>summary small{color:var(--secondary-text-color);font-weight:400}.advanced[open]>summary{border-bottom:1px solid var(--divider-color)}.advanced-fields{display:grid;gap:13px;padding:20px 22px}.advanced-fields .choice-card{margin:0}.form-actions{position:sticky;bottom:0;display:flex;justify-content:flex-end;gap:9px;padding:14px 0;background:var(--primary-background-color);z-index:2}
-    .detail-header{display:grid;grid-template-columns:58px 1fr auto;align-items:center;gap:17px;padding:22px;border-left:4px solid var(--divider-color)}.detail-header.state-actionable{border-left-color:var(--et-info)}.detail-header.state-urgent{border-left-color:var(--et-warning)}.detail-header.state-expired{border-left-color:var(--et-error)}.detail-icon{width:54px;height:54px}.detail-identity .category{color:var(--secondary-text-color);font-size:12px}.detail-identity h2{margin:3px 0 6px;font-size:28px;font-weight:500;overflow-wrap:anywhere}.detail-expiry span{color:var(--secondary-text-color)}.detail-state{display:flex;flex-direction:column;align-items:flex-end;gap:8px}.what-next{margin:14px 0;padding:22px}.what-next h3{margin:0 0 5px;font-size:20px;font-weight:500}.what-next>div:first-child p{margin:0;color:var(--secondary-text-color);line-height:1.5}.primary-workflows{display:flex;gap:9px;margin-top:18px}.prominent{min-height:54px}.prominent span{display:flex;flex-direction:column}.prominent small{font-weight:400;opacity:.85}.ack-explanation{display:flex;align-items:flex-start;gap:7px;margin:16px 0 0;padding-top:14px;border-top:1px solid var(--divider-color);color:var(--secondary-text-color);font-size:13px;line-height:1.45}.ack-explanation strong{color:var(--primary-text-color)}.detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.info-card{padding:20px}.info-card h3,.management h3{margin:0 0 12px;font-size:17px;font-weight:500}.date-row{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--divider-color)}.date-row:last-child{border:0}.date-row>ha-icon{color:var(--primary-color)}.date-row span{display:flex;flex-direction:column;gap:3px}.date-row small,dt{color:var(--secondary-text-color)}dl{display:grid;grid-template-columns:140px 1fr;margin:0}dt,dd{padding:10px 0;border-bottom:1px solid var(--divider-color);line-height:1.4}dd{margin:0}.history-card{grid-column:1/-1}.history-entry{display:flex;gap:12px;padding:10px 0;border-bottom:1px solid var(--divider-color)}.history-entry>span{display:flex;flex-direction:column;gap:4px}.history-entry small{color:var(--secondary-text-color)}.history-entry em{display:flex;align-items:center;gap:5px;font-style:normal}.history-entry em ha-icon{--mdc-icon-size:15px}.management{margin-top:14px;padding:18px 20px}.management>div{display:flex;gap:8px;flex-wrap:wrap}
-    .dialog-backdrop{position:fixed;inset:0;z-index:10;display:grid;place-items:center;padding:18px;background:rgba(0,0,0,.55)}.dialog{width:min(500px,100%);max-height:calc(100vh - 36px);overflow:auto;padding:25px;background:var(--card-background-color);color:var(--primary-text-color);border-radius:var(--ha-card-border-radius,12px);box-shadow:0 12px 35px rgba(0,0,0,.35)}.dialog h2{margin:10px 0 8px;font-size:23px;font-weight:500}.dialog>p,.dialog form>p{color:var(--secondary-text-color);line-height:1.5}.dialog-icon{width:46px;height:46px;display:grid;place-items:center;border-radius:50%;color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 12%,transparent)}.success-icon{color:var(--et-success);background:color-mix(in srgb,var(--et-success) 12%,transparent)}.danger-icon{color:var(--et-error);background:color-mix(in srgb,var(--et-error) 12%,transparent)}.previous-date{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:18px 0;padding:12px;background:color-mix(in srgb,var(--primary-text-color) 5%,transparent);border-radius:8px}.previous-date span{color:var(--secondary-text-color);font-size:13px}.suggestion,.important-note{display:flex;align-items:flex-start;gap:9px;padding:12px;border-radius:8px;font-size:13px;line-height:1.45}.suggestion{color:var(--primary-text-color)!important;background:color-mix(in srgb,var(--primary-color) 9%,transparent)}.important-note{margin-top:18px;background:color-mix(in srgb,var(--et-warning) 13%,transparent)}.important-note span{display:flex;flex-direction:column;gap:3px}.dialog-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:22px}.toast{position:fixed;z-index:20;left:50%;bottom:24px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:calc(100vw - 32px);padding:12px 17px;border-radius:8px;color:#fff;background:#323232;box-shadow:0 4px 14px rgba(0,0,0,.25)}.toast ha-icon{color:#81c784}[hidden]{display:none!important}
-    @media(max-width:780px){.primary-filters{grid-template-columns:1fr 1fr}.search-field{grid-column:1/-1}.more-filter-grid{grid-template-columns:1fr 1fr}.item-card{grid-template-columns:44px minmax(0,1fr)}.item-side{grid-column:2;min-width:0;align-items:flex-start}.quick-actions{flex-wrap:wrap}.choice-list{grid-template-columns:1fr}.choice-list span{min-height:0}.detail-grid{grid-template-columns:1fr}.history-card{grid-column:auto}}
-    @media(max-width:560px){.app{padding-top:18px}.page-header{align-items:stretch;flex-direction:column}.page-header .button{width:100%}.summary{grid-template-columns:1fr 1fr}.summary .next{grid-column:1/-1;border-top:1px solid var(--divider-color)}.summary>div:nth-child(2){border-right:0}.primary-filters,.more-filter-grid{grid-template-columns:1fr}.search-field{grid-column:auto}.item-card{padding:14px;grid-template-columns:minmax(0,1fr)}.item-icon{display:none}.item-side{grid-column:1}.quick-actions{width:100%}.quick-actions .button{flex:1}.form-card{grid-template-columns:1fr;padding:18px}.section-number{display:none}.form-grid,.ack-options{grid-template-columns:1fr}.reminder-controls{grid-template-columns:1fr}.custom-reminder input{width:100%}.wide{grid-column:auto}.detail-header{grid-template-columns:48px 1fr;padding:18px}.detail-icon{width:46px;height:46px}.detail-state{grid-column:1/-1;flex-direction:row;align-items:center}.primary-workflows{flex-direction:column}.primary-workflows .button{width:100%}dl{grid-template-columns:1fr}dt{padding-bottom:2px;border:0}dd{padding-top:2px}.management>div{display:grid;grid-template-columns:1fr 1fr}.management .danger{grid-column:1/-1}.form-actions,.dialog-actions{display:grid;grid-template-columns:1fr 1fr}.dialog{padding:21px}}
-  `;}
+export function header(admin, home) {
+  return `<header><div class="brand"><ha-menu-button></ha-menu-button>
+    <div><h1>Expiry Tracker</h1></div></div>
+    ${admin && home ? button("add", "Add item", "plus", "primary") : ""}
+  </header>`;
 }
 
-customElements.define("expiry-tracker-panel",ExpiryTrackerPanel);
+export function overviewView(settings, filters, mode) {
+  return `<section class="overview" aria-label="Expiries">
+    <div id="summary"></div>
+    <div id="delivery">${deliveryView(settings)}</div>
+    <div class="controls">
+      <div class="toolbar">
+        <label class="search">${icon("magnify")}<input type="search" aria-label="Search items" placeholder="${settings.is_admin ? "Search names, aliases or categories" : "Search names or categories"}" data-filter="search" autocomplete="off"></label>
+        ${button("filters", "Filters", "tune-variant", "secondary", 'aria-expanded="false" aria-controls="filters"')}
+      </div>
+      <div class="filters" id="filters" hidden>
+        <label>Category<select data-filter="category">${categoryOptions(settings, filters)}</select></label>
+        <label>Status<select data-filter="status">${options([["", "Any status"], ...Object.entries(STATUS_LABELS)], filters.status)}</select></label>
+        <label>Tracking<select data-filter="enabled">${options(
+          [
+            ["", "All items"],
+            ["true", "Enabled"],
+            ["false", "Disabled"],
+          ],
+          filters.enabled,
+        )}</select></label>
+        <label>Sort by<select data-filter="sort">${options(
+          [
+            ["status", "Status"],
+            ["expiry", "Expiry date"],
+            ["name", "Name"],
+            ["actionable", "Opening date"],
+          ],
+          filters.sort,
+        )}</select></label>
+        <label class="tick"><input data-filter="actionable" type="checkbox" ${filters.actionable ? "checked" : ""}>Needs attention</label>
+        <label class="tick"><input data-filter="important" type="checkbox" ${filters.important ? "checked" : ""}>Important only</label>
+        ${button("clear-filters", "Clear filters", "", "quiet")}
+      </div>
+      <div class="modes" role="group" aria-label="Display items">
+        ${[
+          ["cards", "Cards", "view-grid-outline"],
+          ["timeline", "Timeline", "timeline-clock-outline"],
+          ["archive", "Archive", "archive-outline"],
+        ]
+          .map(([value, label, symbol]) =>
+            button("view-" + value, label, symbol, "quiet", `aria-pressed="${mode === value}"`),
+          )
+          .join("")}
+      </div>
+      <div id="list-meta"><span id="results-count" role="status" aria-live="polite"></span><span id="bulk"></span></div>
+    </div>
+    <div id="results" aria-busy="true"></div>
+  </section>`;
+}
+
+export const categoryOptions = (settings, filters) =>
+  options(
+    [["", "All categories"], ...settings.categories.map((cat) => [cat, cat])],
+    filters.category,
+  );
+
+export function summaryView(summary, locale, expanded = false) {
+  const box = (
+    row,
+    heading,
+    symbol,
+    when,
+  ) => `<button type="button" class="summary-item" ${row ? `data-open="${esc(row.id)}"` : "disabled"}>
+    <span class="eyebrow">${icon(symbol)}${heading}</span>
+    <strong>${esc(row?.name || "None scheduled")}</strong><span>${when || ""}</span>
+  </button>`;
+  const work = summary.next_actionable,
+    next = summary.next;
+  return `<div class="summary">
+    <button class="metric" data-action="attention"><span>Needs attention</span><strong>${summary.attention}</strong></button>
+    <button class="metric" data-action="urgent"><span>Urgent</span><strong>${summary.urgent}</strong></button>
+    ${button("dates", "Next dates", "calendar-clock-outline", "quiet dates", `aria-expanded="${expanded}"`)}
+    ${box(next, "Next expiry", "calendar-end", next && shortDate(next.expiry_date, locale))}
+    ${box(work, "Next action", "calendar-start", work && (work.actionable ? "Ready now" : shortDate(work.actionable_date, locale)))}
+  </div>`;
+}
+
+export function bulkView(count, visible, admin, mode) {
+  if (!admin || mode === "archive" || !visible.length) return "";
+  return `<div class="actions">
+    ${button("select-visible", count === visible.length ? "Clear selection" : "Select shown", "checkbox-multiple-marked-outline", "quiet")}
+    ${
+      count
+        ? `<strong>${count} selected</strong>
+      ${button("bulk-enable", "Enable", "", "secondary")}
+      ${button("bulk-disable", "Disable", "", "secondary")}
+      ${button("bulk-close", "Archive", "archive-outline", "secondary")}`
+        : ""
+    }
+  </div>`;
+}
+
+function quickAction(name, item, label, symbol, style = "secondary") {
+  return `<button class="${style}" type="button" data-item-action="${name}" data-item-id="${esc(item.id)}" aria-label="${esc(label + " · " + item.name)}">${icon(symbol)}${esc(label)}</button>`;
+}
+
+function itemActive(item) {
+  return item.enabled && !item.closed && !isPassiveItem(item);
+}
+
+function card(item, { admin, selected, mode, locale }) {
+  const active = itemActive(item);
+  const passive = isPassiveItem(item);
+  const archive = mode === "archive";
+  const timeline = mode === "timeline";
+  const action = actionInfo(item);
+  const select = admin && !archive;
+  const when = relativeExpiry(item.days_until_expiry);
+  const note = archive
+    ? "Archived"
+    : passive
+      ? "Expiry only"
+      : !item.enabled
+        ? "Tracking paused"
+        : !item.actionable && item.status === "urgent"
+          ? "Urgent · opens " +
+            formatActionableDate(item.actionable_mode, item.actionable_date, locale)
+          : item.acknowledged
+            ? "Still outstanding"
+            : item.action_type === "custom"
+              ? item.custom_action_label
+              : action.label;
+  return `<article class="item-card ${select ? "with-select" : ""} ${timeline ? "timeline-row" : ""} ${selected.has(item.id) ? "selected" : ""}" data-id="${esc(item.id)}">
+    ${select ? `<label class="selection"><input type="checkbox" data-select-item="${esc(item.id)}" aria-label="Select ${esc(item.name)}" ${selected.has(item.id) ? "checked" : ""}></label>` : ""}
+    <span class="category-icon">${itemIcon(item)}</span>
+    <div class="item-content">
+      <div class="item-title">${item.important ? `<span title="Important" aria-label="Important">${icon("star")}</span>` : ""}
+        <button type="button" class="title-button" data-open="${esc(item.id)}">${esc(item.name)}</button>
+      </div>
+      <span class="meta">${esc(item.category)} · ${esc(note)}</span>
+    </div>
+    <div class="item-date">${badge(item)}<span>${shortDate(item.expiry_date, locale)}${item.days_until_expiry !== 0 ? " · " + esc(when) : ""}</span></div>
+    ${
+      admin && ((active && (item.requires_attention || item.acknowledged)) || archive)
+        ? `<div class="quick-actions">
+      ${
+        archive
+          ? quickAction("reopen", item, "Reopen", "archive-arrow-up-outline")
+          : `${quickAction("renew", item, action.button, "check")}
+        ${item.attention_stage ? quickAction("ack", item, item.acknowledged ? "Undo dismissal" : "Dismiss", "bell-off-outline", "quiet") : ""}`
+      }
+    </div>`
+        : ""
+    }
+  </article>`;
+}
+
+export function resultView({
+  model,
+  collapsed,
+  pagination,
+  settings,
+  summary,
+  mode,
+  locale,
+  selected,
+  filtered,
+}) {
+  const admin = settings.is_admin;
+  const render = (item) => card(item, { admin, selected, mode, locale });
+  if (!pagination.total) {
+    const first = !summary.open && !summary.archived && !filtered && mode !== "archive";
+    const title = first
+      ? "Keep important dates in one place"
+      : filtered
+        ? "No items match these filters"
+        : mode === "archive"
+          ? "No archived items"
+          : "No active items";
+    const info = first
+      ? "Track a document, subscription or warranty. Choose when you want to hear about it."
+      : filtered
+        ? "Try another search or clear the filters."
+        : mode === "archive"
+          ? "Items you archive will keep their dates and history here."
+          : "Check the archive or return to cards to see disabled items.";
+    return `<div class="empty surface">${icon(first ? "calendar-plus" : "calendar-search")}<h2>${title}</h2><p>${info}</p>
+      ${filtered ? button("clear-filters", "Clear filters", "filter-off-outline", "secondary") : admin && first ? button("add", "Add your first item", "plus", "primary") : ""}</div>`;
+  }
+  const content =
+    mode === "cards"
+      ? Object.entries(model.groups)
+          .map(([key, items]) => {
+            if (!items.length) return "";
+            const open = !collapsed.has(key);
+            return `<section class="group ${key}">
+      <h2><button type="button" class="group-title" data-group="${key}" aria-expanded="${open}">
+        ${icon(open ? "chevron-down" : "chevron-right")}${GROUPS[key]}<span class="count">${items.length}</span>
+      </button></h2>
+      ${open ? items.map(render).join("") : ""}</section>`;
+          })
+          .join("")
+      : `<section class="group ${mode}"><h2>${mode === "archive" ? "Archived items" : "Expiry timeline"}</h2>
+    ${mode === "timeline" ? '<p class="hint">Enabled items in expiry order</p>' : ""}
+    ${model.visible.map(render).join("")}</section>`;
+  const pages =
+    pagination.offset || pagination.has_more
+      ? `<nav class="pagination" aria-label="Result pages">
+    ${button("previous", "Previous", "chevron-left", "secondary", pagination.offset ? "" : "disabled")}
+    <span>${pagination.offset + 1}–${pagination.offset + pagination.limit > pagination.total ? pagination.total : pagination.offset + pagination.limit} of ${pagination.total}</span>
+    ${button("next", "Next", "chevron-right", "secondary", pagination.has_more ? "" : "disabled")}</nav>`
+      : "";
+  return content + pages;
+}
+
+function historyText(event, locale) {
+  const at = (date) => formatDate(date, locale, true);
+  switch (event.type) {
+    case "renewed":
+      return `${event.completion && event.completion !== "renew" ? "Completed" : "Renewed"} · ${at(event.previous_expiry_date)} → ${at(event.new_expiry_date)}`;
+    case "closed":
+      return event.completion === "cancel"
+        ? "Cancelled and archived"
+        : `Archived${event.reason ? " · " + event.reason : ""}`;
+    case "reopened":
+      return "Reopened";
+    case "acknowledged":
+      return `Dismissed ${event.stage || "current"} reminder`;
+    case "acknowledgement_reset":
+      return "Dismissal reset";
+    default:
+      return "Updated";
+  }
+}
+
+export function detailView(item, settings, locale) {
+  const active = itemActive(item);
+  const admin = settings.is_admin;
+  const passive = isPassiveItem(item);
+  const action = actionInfo(item);
+  const row = (name, value) => `<dt>${name}</dt><dd>${esc(value)}</dd>`;
+  const warnings = (item.warning_thresholds || [])
+    .map(
+      (days) =>
+        `<li>${esc(reminderLabel(days))} · ${shortDate(addDays(item.expiry_date, -days), locale)}</li>`,
+    )
+    .join("");
+  return `<section class="detail">
+    <div class="page-top">${button("back", "Back", "arrow-left", "quiet")}
+      <div class="actions">
+        ${admin && !item.closed ? button("edit", "Edit", "pencil-outline", "secondary") : ""}
+        ${admin ? button("duplicate", "Duplicate", "content-copy", "quiet") : ""}
+      </div>
+    </div>
+    <section class="surface">
+      <div class="identity"><span class="category-icon">${itemIcon(item)}</span><div>${badge(item)}
+        <h2>${esc(item.name)}</h2><span class="meta">${esc(item.category)}${item.important ? " · Important" : ""}</span></div></div>
+      <dl>
+        ${row("Expiry", formatDate(item.expiry_date, locale) + " · " + relativeExpiry(item.days_until_expiry))}
+        ${item.closed ? row("Archived", formatDateTime(item.closed_at, locale)) + (item.closed_reason ? row("Reason", item.closed_reason) : "") : ""}
+        ${
+          passive
+            ? row("Mode", "Expiry only")
+            : row(
+                "Action",
+                item.action_type === "custom" ? item.custom_action_label : action.label,
+              ) +
+              row(
+                "Opens",
+                formatActionableDate(item.actionable_mode, item.actionable_date, locale),
+              ) +
+              row("Urgent from", formatDate(item.urgent_date, locale)) +
+              (item.action_type === "cancel"
+                ? ""
+                : row("Renewal", recurrenceLabel(item.recurrence_months)))
+        }
+        ${item.acknowledged ? row("Reminder", "Dismissed for this stage. The action is still outstanding.") : ""}
+        ${admin && item.aliases?.length ? row("Aliases", item.aliases.join("\n")) : ""}
+        ${admin && item.notes ? row("Notes", item.notes) : ""}
+      </dl>
+      ${passive ? `<p class="hint">For reference only. Edit the item when the tracked expiry changes. No action or dismissal is needed.</p>` : ""}
+      ${active && item.status === "urgent" && !item.actionable ? `<p class="caution preview">This item is urgent before its action window opens.</p>` : ""}
+      ${
+        admin
+          ? `<div class="actions">
+        ${active ? button("renew", action.button, "check", "primary") : ""}
+        ${active && item.attention_stage ? button("ack", item.acknowledged ? "Undo dismissal" : "Dismiss", "bell-off-outline", "secondary") : ""}
+        ${item.closed ? button("reopen", "Reopen", "archive-arrow-up-outline", "primary") : button("toggle", item.enabled ? "Disable" : "Enable", "", "secondary") + button("close", "Archive", "archive-outline", "secondary")}
+        ${button("delete", "Delete", "delete-outline", "danger quiet")}</div>`
+          : ""
+      }
+    </section>
+    <section class="surface"><h3>${icon("bell-outline")}Tracking settings</h3>
+      <dl>
+        ${row("Tracking", item.closed ? "Archived" : item.enabled ? "Enabled" : "Disabled")}
+        ${row("Expiry notification", item.notify_expiry ? "On" : "Off")}
+        ${
+          passive
+            ? ""
+            : row("Opening alert", item.notify_actionable ? "On" : "Off") +
+              row("Urgent alert", item.notify_urgent ? "On" : "Off") +
+              row(
+                "Repeats",
+                settings.capabilities.reminders_active
+                  ? "Managed by Reminders"
+                  : item.require_acknowledgement && item.repeat_until_acknowledged
+                    ? `Every ${item.repeat_interval_hours} hours until dismissed`
+                    : "Off",
+              )
+        }
+        ${admin ? row("Assist", item.assist_shared ? (settings.capabilities.llm_read && item.enabled ? "Shared" : "Sharing paused") : "Private") + row("Individual sensor", item.expose_entity ? "On" : "Off") : ""}
+      </dl>
+      <h4>Advance warnings</h4>${warnings ? `<ul>${warnings}</ul>` : '<p class="hint">None</p>'}
+      <div class="copy-id"><code>${esc(item.id)}</code>${button("copy-id", "Copy ID", "content-copy", "quiet")}</div>
+    </section>
+    ${
+      admin
+        ? `<section class="surface"><h3>${icon("history")}History</h3><ol class="history">
+      ${[...(item.history || [])]
+        .reverse()
+        .map(
+          (event) =>
+            `<li><span>${esc(historyText(event, locale))}</span><time>${esc(formatDateTime(event.at, locale))}</time></li>`,
+        )
+        .join("")}
+      <li><span>Created</span><time>${esc(formatDateTime(item.created_at, locale))}</time></li></ol></section>`
+        : ""
+    }
+  </section>`;
+}

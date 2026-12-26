@@ -1,45 +1,101 @@
 import assert from "node:assert/strict";
-import {readFile} from "node:fs/promises";
 import test from "node:test";
 
-const source = await readFile(
-  new URL("../custom_components/expiry_tracker/frontend/expiry-tracker-panel.js", import.meta.url),
-  "utf8",
-);
+import {
+  delivery,
+  deliveryView,
+} from "../custom_components/expiry_tracker/frontend/expiry-tracker-ui.mjs";
+import { editorView } from "../custom_components/expiry_tracker/frontend/expiry-tracker-editor.js";
+import { waitForDelivery } from "../custom_components/expiry_tracker/frontend/expiry-tracker-state.mjs";
 
-test("panel-level delivery UI is admin-only, capability-gated, and uses no new storage", () => {
-  assert.match(source, /Delivered by Reminders/);
-  assert.match(source, /Using built-in notifications/);
-  assert.match(source, /settings\.capabilities\?\.reminders_available/);
-  assert.match(source, /this\.view!=="form"&&this\.settings\.is_admin/);
-  assert.match(source, /data-use-reminders/);
-  assert.match(source, /update_delivery",\{use_reminders:useReminders\}/);
-  assert.doesNotMatch(source, /localStorage|sessionStorage/);
+function settings(caps = {}, admin = true, reminders = false) {
+  return {
+    categories: [],
+    is_admin: admin,
+    options: { use_reminders: reminders },
+    capabilities: {
+      reminders_available: true,
+      native_status: "ready",
+      reminders_active: reminders,
+      delivery_backend: reminders ? "reminders" : "native",
+      ...caps,
+    },
+  };
+}
+
+test("delivery view is admin-only and only offers available actions", () => {
+  assert.equal(deliveryView(settings({}, false)), "");
+  assert.doesNotMatch(deliveryView(settings({ reminders_available: false })), /data-use-reminders/);
+  const inactive = deliveryView(settings({ native_status: "unconfigured" }));
+  assert.match(inactive, /No notification service configured/);
+  assert.doesNotMatch(inactive, /test-delivery/);
+  assert.match(deliveryView(settings()), /test-delivery/);
+  assert.match(deliveryView(settings({ storage_error: true })), /last save could not be verified/);
+  assert.match(deliveryView(settings({}, true, true)), /Delivered by Reminders/);
+  assert.equal(delivery(settings({ reminders_failed: 1 }, true, true)).warning, true);
+  assert.match(delivery(settings({ cleanup_pending: true })).title, /cleanup/);
+  for (const native_status of ["unavailable", "missing_target", "failed"]) {
+    assert.equal(delivery(settings({ native_status })).warning, true);
+  }
 });
 
-test("item forms retain delivery information but never include the global toggle", () => {
-  const formReminders = source.match(/formReminders\(item,reminders\)\{([\s\S]*?)\n  formRenewal/)[1];
-  assert.match(formReminders, /Delivered by Reminders/);
-  assert.match(formReminders, /Using built-in notifications/);
-  assert.doesNotMatch(formReminders, /data-use-reminders|Use Reminders for delivery/);
+test("global controls stay out of forms, Reminders retains milestones and hides native repeats", () => {
+  const native = editorView(settings(), true);
+  const companion = editorView(settings({}, true, true), true);
+  for (const form of [native, companion]) {
+    assert.doesNotMatch(form, /data-use-reminders/);
+    for (const field of [
+      "warning_thresholds",
+      "notify_actionable",
+      "notify_urgent",
+      "notify_expiry",
+      "urgent_days_before",
+    ]) {
+      assert.ok(form.includes(`name="${field}"`));
+    }
+  }
+  assert.match(companion, /Delivered by Reminders/);
+  assert.match(native, /Built-in notifications ready/);
+  assert.match(native, /repeat_interval_hours/);
+  assert.doesNotMatch(companion, /repeat_interval_hours/);
 });
 
-test("delivery switch remains pending until refreshed backend capabilities confirm it", () => {
-  assert.match(source, /Switching to Reminders…/);
-  assert.match(source, /Switching to built-in notifications…/);
-  assert.match(source, /await this\.refreshDeliverySettings\(useReminders\)/);
-  assert.match(source, /settings\.capabilities\?\.delivery_backend===backend/);
-  assert.doesNotMatch(source, /this\.settings=await this\.call\("update_delivery"/);
+test("switch waits for both the saved setting and a working backend, tolerating reload", async () => {
+  let t = 0,
+    step = 0;
+  const delays = [];
+  const result = await waitForDelivery(
+    async (command) => {
+      assert.equal(command, "settings");
+      if (step++ === 0) throw new Error("reloading");
+      if (step === 2) return settings();
+      if (step === 3) return settings({ delivery_backend: "native" }, true, true);
+      return settings({}, true, true);
+    },
+    true,
+    {
+      now: () => t,
+      wait: (ms) => {
+        t += ms;
+        delays.push(ms);
+      },
+    },
+  );
+  assert.equal(result.capabilities.delivery_backend, "reminders");
+  assert.deepEqual(delays, [200, 300, 450]);
 });
 
-test("Reminders mode retains milestone controls while hiding native delivery controls", () => {
-  assert.match(source, /native-reminder-controls" \$\{active\?"hidden":""\}/);
-  assert.match(source, /require_acknowledgement/);
-  assert.match(source, /repeat_until_acknowledged/);
-  assert.match(source, /repeat_interval_hours/);
-  assert.match(source, /warning_thresholds/);
-  assert.match(source, /notify_actionable/);
-  assert.match(source, /notify_urgent/);
-  assert.match(source, /notify_expiry/);
-  assert.match(source, /urgent_days_before/);
+test("a missing backend times out with a clear recovery message", async () => {
+  let t = 0;
+  await assert.rejects(
+    waitForDelivery(async () => settings(), true, {
+      now: () => t,
+      wait: (ms) => {
+        assert.ok(ms <= 1500);
+        t += ms;
+      },
+    }),
+    /still reconnecting/,
+  );
+  assert.ok(t >= 30000);
 });
