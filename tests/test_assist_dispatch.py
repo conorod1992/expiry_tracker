@@ -352,3 +352,28 @@ async def test_panel_approval_bound_to_requesting_administrator(
         assert (await panel(decision))["success"]
         assert not (await panel("approve"))["success"]
     assert len(enabled.runtime_data.list_items()) == 1
+
+
+async def test_edit_proposal_predicts_reset_before_confirm(hass, enabled, hass_admin_user):
+    async def turn(**fields):
+        api = await llm.async_get_api(hass, ADMIN_API, context(hass_admin_user))
+        return await call(api, "edit_item", **fields)
+
+    manager = enabled.runtime_data
+    record = await manager.async_create_item(
+        item_data(
+            assist_shared=True,
+            expiry_date="2035-09-10",
+            actionable_mode="immediate",
+            notes="Private draft",
+        )
+    )
+    await manager.async_acknowledge(record.id)
+    proposal = await turn(item_id=record.id, expiry_date="2035-10-10")
+    assert proposal["previous"] == {"expiry_date": "2035-09-10"}
+    assert "Private draft" not in json.dumps(proposal)
+    assert proposal["resets_dismissal"] and proposal["before"]["dismissed"]
+    assert not proposal["after"]["dismissed"] and proposal["after"]["requires_attention"]
+    assert manager.get_item(record.id).acknowledged
+    saved = await turn(confirmation_id=proposal["confirmation_id"])
+    assert saved["item"] == proposal["after"]

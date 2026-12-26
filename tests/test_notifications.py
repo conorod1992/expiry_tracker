@@ -289,13 +289,24 @@ async def test_recheck_during_slow_send_and_prevent_overlapping_sweeps(due, oper
         assert "urgent" in manager.get_item(item.id).last_notifications
 
 
-async def test_checkpoint_batch_count_and_retry(due):
+async def test_checkpoint_batch_count_and_retry(due, monkeypatch):
     hass, manager, storage = due
     for i in range(100):
         await manager.async_create_item(item_data(name=f"Item {i}", expiry_date="2026-08-27"))
     saves = storage.save_count
+    item_type = type(manager.list_items()[0])
+    original = item_type.to_dict
+    converted = []
+
+    def track(item):
+        converted.append(item.id)
+        return original(item)
+
+    monkeypatch.setattr(item_type, "to_dict", track)
     await async_process_notifications(hass)
     assert storage.save_count - saves == 4
+    assert len(converted) == len(set(converted)) == 100
+    assert all("urgent" in row["last_notifications"] for row in storage.records)
     await async_process_notifications(hass)
     assert len(hass.services.calls) == 100
     assert storage.save_count - saves == 4

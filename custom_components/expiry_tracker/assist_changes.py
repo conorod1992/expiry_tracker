@@ -56,8 +56,16 @@ class Proposal:
     changes: dict[str, Any]
 
     def response(self, token: str, today: date, *, panel: bool) -> dict[str, Any]:
+        previous = self.before.to_dict() if self.before and self.after else {}
         return {
             "confirmation_required": True,
+            "previous": {k: previous[k] for k in self.changes if k in _EDITABLE and k in previous},
+            "resets_dismissal": bool(
+                self.before
+                and self.before.acknowledged
+                and self.after
+                and not self.after.acknowledged
+            ),
             "confirmation_id": token,
             "expires_in_seconds": max(0, round(self.expires - monotonic())),
             "action": self.action,

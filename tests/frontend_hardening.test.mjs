@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
+import { dialogView } from "../custom_components/expiry_tracker/frontend/expiry-tracker-dialogs.js";
 import { esc } from "../custom_components/expiry_tracker/frontend/expiry-tracker-ui.mjs";
 import {
   blankItem,
@@ -154,4 +155,26 @@ test("bulk updates continue after errors and undo targets successful revisions",
     "reopen",
   );
   assert.deepEqual(restored.succeeded, [record]);
+});
+
+test("Assist approvals identify the exact record and show changed values and dismissal effects", () => {
+  const before = { id: "example-id", name: "A & B", category: "Travel", expiry_date: "2028-07-12" };
+  const proposal = {
+    before,
+    previous: { name: before.name },
+    changes: { name: "<changed>" },
+    action: "edit_item",
+    resets_dismissal: true,
+  };
+  const review = dialogView({ type: "proposal", proposal }, "en");
+  assert.match(review, /example-id/);
+  assert.match(review, /A &amp; B → &lt;changed&gt;/);
+  assert.match(review, /reset the current dismissal/);
+  const deletion = dialogView(
+    { type: "proposal", proposal: { before, changes: {}, permanent: true, action: "remove_item" } },
+    "en",
+  );
+  assert.match(deletion, /example-id/);
+  assert.match(deletion, /permanently removes the item and all its history/);
+  assert.doesNotMatch(deletion, /<changed>/);
 });

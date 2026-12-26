@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,6 +19,25 @@ ACTION_TYPES = {
     "cancel",
     "check",
     "custom",
+}
+
+
+_ATTENTION_STATE_FIELDS = frozenset(
+    {
+        "expiry_date",
+        "requires_action",
+        "actionable_mode",
+        "actionable_offset_value",
+        "actionable_offset_unit",
+        "actionable_from",
+        "urgent_days_before",
+    }
+)
+_NOTIFICATION_STATE_FIELDS = {
+    "warning_thresholds",
+    "notify_actionable",
+    "notify_urgent",
+    "notify_expiry",
 }
 
 
@@ -280,7 +299,10 @@ class ExpiryItem:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        result = asdict(self)
+        # History and notification maps are projected below. Avoid recursively
+        # copying every history twice, especially on the first write after startup.
+        result = {field.name: getattr(self, field.name) for field in fields(self)}
+        result["last_notifications"] = dict(self.last_notifications or {})
         result["expiry_date"] = self.expiry_date.isoformat()
         result["actionable_from"] = (
             self.actionable_from.isoformat() if self.actionable_from else None
@@ -321,4 +343,21 @@ class ExpiryItem:
         )
         if updated.expiry_date == date.max and self.expiry_date != date.max:
             raise ItemValidationError("Expiry must be before 9999-12-31 to fit an all-day event")
+        # A proposed edit and the committed version must agree on delivery and
+        # attention, including when a date change rearms a dismissed stage.
+        attention_changed = any(
+            getattr(self, field) != getattr(updated, field) for field in _ATTENTION_STATE_FIELDS
+        )
+        notifications_changed = attention_changed or any(
+            getattr(self, field) != getattr(updated, field) for field in _NOTIFICATION_STATE_FIELDS
+        )
+        if notifications_changed or updated.enabled != self.enabled:
+            updated = replace(
+                updated,
+                acknowledged=False if attention_changed else updated.acknowledged,
+                acknowledged_stage=None if attention_changed else updated.acknowledged_stage,
+                acknowledged_at=None if attention_changed else updated.acknowledged_at,
+                last_notifications={} if notifications_changed else updated.last_notifications,
+                schedule_revision=self.schedule_revision + 1,
+            )
         return updated

@@ -13,17 +13,26 @@ function proposalView(proposal) {
     edit_item: "Save changes",
     remove_item: "Delete permanently",
   }[change];
+  const record = proposal.before || proposal.after;
+  const previous = proposal.previous || {};
+  const display = (value) => {
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    if (Array.isArray(value)) return value.length ? esc(value.join(", ")) : "None";
+    return esc(value ?? "None");
+  };
   const fields = Object.entries(proposal.changes)
     .map(
       ([field, value]) =>
-        `<dt>${esc(field.replaceAll("_", " "))}</dt><dd>${esc(value ?? "None")}</dd>`,
+        `<dt>${esc(field.replaceAll("_", " "))}</dt><dd>${Object.hasOwn(previous, field) ? `${display(previous[field])} → ` : ""}${display(value)}</dd>`,
     )
     .join("");
   return {
     title: "Review Assist request",
     label,
     danger: proposal.permanent,
-    content: `<p><strong>${esc(name)}</strong> · ${esc(proposal.before?.expiry_date || proposal.after?.expiry_date)}</p>
+    content: `<p><strong>${esc(name)}</strong> · ${esc(record.category)} · ${esc(record.expiry_date)}</p>
+      ${proposal.before ? `<code>${esc(record.id)}</code>` : ""}
+      ${proposal.resets_dismissal ? "<p>This change will reset the current dismissal. You may receive another reminder.</p>" : ""}
       ${proposal.permanent ? "<p>This permanently removes the item and all its history.</p>" : `<dl>${fields}</dl>`}
       ${change === "add_item" ? "<p>This item will be shared with Assist.</p>" : ""}
       <p class="hint">Only approve this if you requested the change. The preview expires after five minutes.</p>`,

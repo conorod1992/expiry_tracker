@@ -133,3 +133,41 @@ async def test_save_is_invisible_to_readers_until_success(manager):
     gate.set()
     item = await writing
     assert manager.get_item(item.id) == item
+
+
+async def test_failed_edit_never_enters_a_later_snapshot(manager, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    one = await manager.async_create_item(item_data(name="Original", notes="First line"))
+    two = await manager.async_create_item(item_data(name="Second"))
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            manager._storage, "async_save", AsyncMock(side_effect=OSError("Out of space"))
+        )
+        with pytest.raises(OSError):
+            await manager.async_update_item(one.id, {"name": "Rejected"})
+    await manager.async_update_item(two.id, {"important": True})
+    await manager.async_load()
+    assert manager.get_item(one.id).name == "Original"
+    assert manager.get_item(two.id).important
+    await manager.async_delete_item(one.id)
+    await manager.async_load()
+    assert [row.id for row in manager.list_items()] == [two.id]
+
+
+def test_export_has_its_own_mutable_collections():
+    item = ExpiryItem.create(
+        item_data(
+            aliases=["Original"],
+            history=[{"type": "updated"}],
+            last_notifications={"urgent": "received"},
+        )
+    )
+    exported = item.to_dict()
+    exported["aliases"].clear()
+    exported["warning_thresholds"].clear()
+    exported["history"][0]["type"] = "changed"
+    exported["last_notifications"].clear()
+    assert item.aliases == ("Original",) and item.warning_thresholds
+    assert item.history == ({"type": "updated"},)
+    assert item.last_notifications == {"urgent": "received"}

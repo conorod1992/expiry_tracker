@@ -27,25 +27,6 @@ class StorageProtocol(Protocol):
     async def async_save(self, records: list[dict[str, Any]]) -> None: ...
 
 
-_ATTENTION_STATE_FIELDS = frozenset(
-    {
-        "expiry_date",
-        "requires_action",
-        "actionable_mode",
-        "actionable_offset_value",
-        "actionable_offset_unit",
-        "actionable_from",
-        "urgent_days_before",
-    }
-)
-_NOTIFICATION_STATE_FIELDS = _ATTENTION_STATE_FIELDS | {
-    "warning_thresholds",
-    "notify_actionable",
-    "notify_urgent",
-    "notify_expiry",
-}
-
-
 def _system_local_date(value: datetime | None = None) -> date:
     """Fallback for standalone users of the manager outside Home Assistant."""
     return value.astimezone().date() if value is not None else datetime.now(UTC).astimezone().date()
@@ -62,6 +43,7 @@ class ExpiryTrackerManager:
         self._notify = notify
         self._local_date = local_date
         self._items: dict[str, ExpiryItem] = {}
+        self._stored_rows: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
         self.delivery_lock = asyncio.Lock()
         self.active = True
@@ -111,12 +93,10 @@ class ExpiryTrackerManager:
             if item.id in loaded:
                 raise DuplicateItemIdError(f"duplicate stored item ID: {item.id}")
             loaded[item.id] = item
-        self._items = loaded
         if migrated:
-            await self._storage.async_save(self._snapshot())
-
-    def _snapshot(self) -> list[dict[str, Any]]:
-        return [item.to_dict() for item in self._items.values()]
+            await self._storage.async_save([item.to_dict() for item in loaded.values()])
+        self._items = loaded
+        self._stored_rows.clear()
 
     async def async_stop(self) -> None:
         """Reject late writers and wait for an in-progress durable save before reload."""
@@ -129,11 +109,21 @@ class ExpiryTrackerManager:
         if not self.active:
             raise ValueError("Expiry Tracker is reloading. Please retry.")
         try:
-            await self._storage.async_save([item.to_dict() for item in items.values()])
+            # Items are immutable. Reuse an unchanged item's verified projection
+            # instead of copying every history for every receipt checkpoint.
+            # Compare object identity since a delivery does not bump the edit revision.
+            records = {
+                key: self._stored_rows[key]
+                if key in self._stored_rows and self._items.get(key) is item
+                else item.to_dict()
+                for key, item in items.items()
+            }
+            await self._storage.async_save(list(records.values()))
         except Exception:
             self.storage_error = True
             raise
         self.storage_error = False
+        self._stored_rows = records
         self._items = items
         self._notify()
 
@@ -160,26 +150,6 @@ class ExpiryTrackerManager:
         async with self._lock:
             old = self._checked(item_id, expected_revision)
             new = old.updated(changes)
-            attention_changed = any(
-                getattr(old, field) != getattr(new, field) for field in _ATTENTION_STATE_FIELDS
-            )
-            notifications_changed = any(
-                getattr(old, field) != getattr(new, field) for field in _NOTIFICATION_STATE_FIELDS
-            )
-            if attention_changed or notifications_changed or old.enabled != new.enabled:
-                payload = new.to_dict()
-                if attention_changed:
-                    payload.update(
-                        {
-                            "acknowledged": False,
-                            "acknowledged_stage": None,
-                            "acknowledged_at": None,
-                        }
-                    )
-                if notifications_changed:
-                    payload["last_notifications"] = {}
-                payload["schedule_revision"] = old.schedule_revision + 1
-                new = ExpiryItem.from_dict(payload)
             await self._commit({**self._items, item_id: new})
         await self._changed("update", new)
         return new
