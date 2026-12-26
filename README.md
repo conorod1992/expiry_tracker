@@ -320,7 +320,7 @@ A **Cancel / end** action archives the item and records the cancellation. It nee
 
 Open **Settings → Devices & services → Expiry Tracker** and choose the **Configure** gear beside the integration entry. You can also reach this page from **Open settings** in the sidebar's delivery section. Defaults apply to new items. Enter warning offsets such as `90, 30, 7` in days, from 0 to 36,500. Leave the field blank for no advance warnings.
 
-For built-in notifications, enter a Home Assistant `notify` action such as `notify.mobile_app_my_phone`. If using `notify.send_message`, enter a notify entity such as `notify.my_phone` as the target. For other notify actions, use the optional target supported by that action. Leave the action blank to turn off built-in delivery.
+For built-in notifications, enter a Home Assistant `notify` action such as `notify.mobile_app_my_phone`. If using `notify.send_message`, enter an existing notify entity such as `notify.my_phone` as the target. Missing or unavailable entities are shown in the status and do not consume pending alerts. For other notify actions, use the optional target supported by that action. Leave the action blank to turn off built-in delivery.
 
 Administrators can expand the delivery status in the sidebar and choose **Send test** or **Test built-in fallback**. The test uses a fixed message and the saved destination. A successful call means Home Assistant accepted it. Check the receiving device too.
 
@@ -334,9 +334,9 @@ Delivery receipts are saved in groups of up to 25 successful sends and at the en
 
 If you use [Reminders](https://github.com/conorod1992/reminders-ha) (tested with 3.0.0), enable **Use Reminders** in the sidebar or integration options. Configure a built-in destination as well if you want fallback delivery.
 
-Expiry Tracker keeps its own milestones synchronised with Reminders. On overlapping dates, the action or urgency milestone takes priority over a duplicate warning. Warning reminders are informational. Dismissal of the current stage works from either side. Snoozes remain in Reminders. A request to complete an item opens a review in the administrator's panel or waits while a draft is open.
+Expiry Tracker keeps its own milestones synchronised with Reminders. On overlapping dates, the action or urgency milestone takes priority over a duplicate warning. Warning reminders are informational. Dismissal of the current stage works from either side. Snoozes remain in Reminders. A verified renewal request opens a review in the administrator's panel or waits while a draft is open. It leaves the expiry unchanged until confirmation. For **Cancel / end**, selecting **Cancelled** on the current reminder records the cancellation and archives the item directly.
 
-Check the status if a service is unavailable or individual records fail. Recovery retries every five minutes and rechecks the collection daily. A failed record can fall back to built-in alerts after its remote reminders have been cleared. Other records keep using Reminders. Pending cleanup means previous reminders may still arrive.
+Check the status if a service is unavailable or individual records fail. Recovery retries every five minutes and rechecks the collection daily. Delivery status changes refresh an open list on the periodic check. Edits made during reconnection are synchronised after the initial comparison. A failed record can fall back to built-in alerts after its remote reminders have been cleared. Other records keep using Reminders. Pending cleanup means previous reminders may still arrive.
 
 ---
 
@@ -536,7 +536,7 @@ Diagnostics deliberately exclude personal item details such as:
 
 Diagnostics contain aggregate counts, counts for the built-in categories, integration/storage versions and non-sensitive collection-wide options. Notification identifiers are redacted, and custom categories are reported only as anonymous counts.
 
-Signed-in household users can see the shared human collection in the panel, including unshared Assist items. Only administrators can change it through the panel. Viewer details and ordinary user queries omit notes, alias lists, history, archive reasons and delivery logs. Trusted automations and administrators can access the full records.
+Signed-in household users can see the shared human collection in the panel, including unshared Assist items. Only administrators can change it through the panel. Viewer details and ordinary user queries omit notes, alias lists, history, archive reasons and delivery logs. Panel and automation searches by signed-in non-administrators skip aliases. Assist can match aliases on records explicitly shared with it. Trusted automations and administrators can access the full records.
 
 History is limited to 50 entries per item. The latest known completion is retained separately.
 
@@ -630,5 +630,7 @@ For the live suite, use a fresh environment with `requirements/ha-2026.12.txt`. 
 Keep each Core, matching frontend and compatible fixture dependencies together when refreshing the pins. Resolve upgrades in a clean environment, run `pip check` and repeat the corresponding workflow jobs.
 
 ## Releases
+
+For hand-written release notes, commit `.github/releases/vX.Y.Z.md` with the changes before merging to `main`. With no matching file, GitHub generates the notes.
 
 Dispatch **Release** from `main` with the target version in `X.Y.Z` form. The workflow validates the staged candidate before publishing. If publication stops after the metadata commit or tag, rerun with the same version while that exact release commit is still at the tip of `main`. Conflicting tags, unexpected file changes or existing releases require inspection. The tests simulate publishing in temporary Git histories.

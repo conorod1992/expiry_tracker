@@ -76,12 +76,26 @@ def stage(target: str) -> str:
     return run("git", "write-tree")
 
 
+def release_notes(target: str) -> tuple[str, ...]:
+    """Use reviewed notes from the candidate when present, otherwise GitHub's summary."""
+    path = f".github/releases/v{target}.md"
+    file = ROOT / path
+    if not file.exists() and not file.is_symlink():
+        return ("--generate-notes",)
+    # Do not publish a local file or a link outside the validated tree.
+    run("git", "ls-files", "--error-unmatch", "--", path)
+    if file.is_symlink() or not file.is_file() or not file.read_text(encoding="utf-8").strip():
+        raise RuntimeError(f"Expected non-empty release notes in {path}")
+    return ("--notes-file", path)
+
+
 @dataclass(frozen=True)
 class Plan:
     source: str
     tree: str
     resume: bool
     tagged: bool
+    notes: tuple[str, ...]
 
 
 def plan(target: str) -> Plan:
@@ -108,7 +122,8 @@ def plan(target: str) -> Plan:
     elif latest != f"v{current}" or requested <= version_parts(current):
         raise RuntimeError("Main must match the latest published version before a new bump")
     run("git", "merge-base", "--is-ancestor", latest, head)
-    return Plan(head, stage(target), resume, tag is not None)
+    notes = release_notes(target)
+    return Plan(head, stage(target), resume, tag is not None, notes)
 
 
 def publish(target: str, expected_tree: str, expected_source: str) -> None:
@@ -140,7 +155,7 @@ def publish(target: str, expected_tree: str, expected_source: str) -> None:
         head,
         "--title",
         tag,
-        "--generate-notes",
+        *candidate.notes,
     )
 
 

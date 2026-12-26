@@ -64,6 +64,7 @@ def repo(tmp_path, monkeypatch):
             assert (
                 "--verify-tag" in cmd and state.tag == state.head == cmd[cmd.index("--target") + 1]
             )
+            state.notes = cmd[cmd.index("--title") + 2 :]
             state.releases += 1
             if state.fail:
                 raise subprocess.CalledProcessError(1, cmd)
@@ -96,6 +97,47 @@ def test_failed_publication_resumes_without_another_bump_or_tag(repo):
     repo.fail = False
     module.publish("1.1.0", tree, repo.head)
     assert repo.head == head and repo.pushes == 1 and repo.releases == 2
+    assert repo.notes == ("--generate-notes",)
+
+
+def test_publishes_reviewed_notes_for_the_requested_version(repo):
+    module = repo.module
+    path = ".github/releases/v1.1.0.md"
+    file = module.ROOT / path
+    file.parent.mkdir(parents=True)
+    file.write_text("## Upgrade and setup\n", encoding="utf-8")
+    module.run("git", "add", path)
+    module.run("git", "commit", "-m", "Review the release notes")
+    repo.head = module.run("git", "rev-parse", "HEAD")
+    tree = module.plan("1.1.0").tree
+    module.run("git", "restore", "--staged", "--worktree", "--", *module.FILES)
+    repo.fail = True
+    with pytest.raises(subprocess.CalledProcessError):
+        module.publish("1.1.0", tree, repo.head)
+    assert repo.notes == ("--notes-file", path)
+    repo.fail = False
+    module.publish("1.1.0", tree, repo.head)
+    assert repo.notes == ("--notes-file", path)
+    assert repo.pushes == 1 and repo.releases == 2
+
+
+@pytest.mark.parametrize("reason", ["empty", "untracked", "link"])
+def test_unreviewed_or_unusable_notes_stop_before_push(repo, reason):
+    module = repo.module
+    file = module.ROOT / ".github/releases/v1.1.0.md"
+    file.parent.mkdir(parents=True)
+    if reason == "link":
+        file.symlink_to("../../feature")
+    else:
+        file.write_text(" " if reason == "empty" else "Local text", encoding="utf-8")
+    if reason != "untracked":
+        module.run("git", "add", str(file))
+        module.run("git", "commit", "-m", "Invalid notes")
+        repo.head = module.run("git", "rev-parse", "HEAD")
+    with pytest.raises((RuntimeError, subprocess.CalledProcessError)):
+        module.plan("1.1.0")
+    assert repo.pushes == repo.releases == 0
+    assert module.current_version(module.ROOT) == "1.0.0"
 
 
 def test_resume_old_workflow_bump_with_no_tag(repo):
