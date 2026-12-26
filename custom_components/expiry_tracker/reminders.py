@@ -436,13 +436,14 @@ class ReminderBackend:
             return not failed
 
     @property
+    def installed(self) -> bool:
+        """Only this instance may clean up its own registration."""
+        return self.hass.data.get(_BACKEND_DATA_KEY) is self
+
+    @property
     def current(self) -> bool:
         """A previous entry's pending work must never change its replacement."""
-        return (
-            self.manager.active
-            and not self._detached
-            and self.hass.data.get(_BACKEND_DATA_KEY) is self
-        )
+        return self.manager.active and not self._detached and self.installed
 
     async def async_activate(self) -> bool:
         """Queue edits behind the snapshot, including during initial setup and recovery."""
@@ -653,12 +654,12 @@ async def async_cleanup_reminders(hass: HomeAssistant, *, remove_remote: bool = 
     if not isinstance(backend, ReminderBackend):
         return True
     await backend.async_detach()
-    if not remove_remote or hass.data.get(_BACKEND_DATA_KEY) is not backend:
+    if not remove_remote or not backend.installed:
         return True
     if not await backend.async_remove_all():
         backend.cleanup_pending = True
         return False
-    if hass.data.get(_BACKEND_DATA_KEY) is backend:
+    if backend.installed:
         hass.data.pop(_BACKEND_DATA_KEY, None)
     return True
 
@@ -684,7 +685,7 @@ async def async_setup_reminders(
         cleanup_backend = ReminderBackend(hass, manager, owner_user_id)
         hass.data[_BACKEND_DATA_KEY] = cleanup_backend
         if await cleanup_backend.async_remove_all():
-            if hass.data.get(_BACKEND_DATA_KEY) is cleanup_backend:
+            if cleanup_backend.installed:
                 hass.data.pop(_BACKEND_DATA_KEY, None)
         else:
             cleanup_backend.cleanup_pending = True

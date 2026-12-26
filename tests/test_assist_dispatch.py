@@ -301,6 +301,10 @@ async def test_reject_stale_expired_unshared_and_invalid_changes(
     manager = enabled.runtime_data
     record = await manager.async_create_item(item_data(assist_shared=True))
     private = await manager.async_create_item(item_data())
+    with pytest.raises(
+        HomeAssistantError, match="id returned by expiry_tracker__query_expiry_items as item_id"
+    ):
+        await turn("remove_item")
     for name, args in [
         ("remove_item", {"item_id": private.id}),
         ("edit_item", {"item_id": private.id, "name": "X"}),

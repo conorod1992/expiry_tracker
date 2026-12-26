@@ -113,7 +113,9 @@ class PendingChanges:
             changes["id"] = after.id
         else:
             if not args.get("item_id"):
-                raise ValueError("Use the exact item_id returned by query_expiry_items")
+                raise ValueError(
+                    "Use the id returned by expiry_tracker__query_expiry_items as item_id"
+                )
             before = shared_item(get_manager(hass), args["item_id"], active=True)
             if action == "edit_item":
                 after = before.updated(changes)
