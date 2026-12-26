@@ -31,11 +31,11 @@ jobs:
       matrix:
         core: ["2026.8", "2026.10", "2026.12"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.source || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
           cache: pip
@@ -57,7 +57,7 @@ jobs:
           ruff format --check .
           ruff check .
           mypy custom_components/expiry_tracker
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: matrix.core == '2026.10'
         with:
           node-version: "24.19.0"
@@ -68,7 +68,7 @@ jobs:
           node --test tests/*.test.mjs
       - name: Check out Reminders 3.0.0
         if: matrix.core == '2026.10'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: conorod1992/reminders-ha
           ref: 2aab1dbe207d63d10c94a2a88dcf8da23f939819
@@ -86,12 +86,14 @@ jobs:
         if: matrix.core == '2026.12'
         run: |
           python -m playwright install --with-deps chromium --only-shell
+          # Core's frontend loads camera and FFmpeg even with no camera devices.
+          sudo apt-get install -y --no-install-recommends ffmpeg libturbojpeg0
           python tests_live/smoke.py "$RUNNER_TEMP/expiry-shots"
 
   hassfest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.source || github.sha }}
           persist-credentials: false
@@ -103,7 +105,7 @@ jobs:
   hacs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.source || github.sha }}
           persist-credentials: false
